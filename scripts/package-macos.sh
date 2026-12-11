@@ -53,6 +53,14 @@ plutil -lint "$APP/Contents/Info.plist"
 
 IDENTITY="${CODESIGN_IDENTITY:--}"
 if [[ "$IDENTITY" == "-" ]]; then
+    # Auto-detect a sole Developer ID identity in the login keychain.
+    DETECTED="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\([^"]*Developer ID Application[^"]*\)".*/\1/p' | head -1)"
+    if [[ -n "$DETECTED" ]]; then
+        IDENTITY="$DETECTED"
+        echo "==> auto-detected Developer ID identity: $IDENTITY"
+    fi
+fi
+if [[ "$IDENTITY" == "-" ]]; then
     echo "==> ad-hoc signing (NOT notarized — Gatekeeper will warn on other Macs)"
     codesign --force --deep --sign - "$APP"
 else
@@ -67,15 +75,23 @@ hdiutil create -volname "FileMap" -srcfolder "$STAGE" -ov -format UDZO "dist/Fil
 rm -rf "$STAGE"
 
 if [[ "${NOTARIZE:-0}" == "1" ]]; then
-    : "${APPLE_ID:?set APPLE_ID} ${TEAM_ID:?set TEAM_ID} ${APP_PASSWORD:?set APP_PASSWORD (app-specific password)}"
     echo "==> submitting DMG for notarization (this can take minutes)"
-    xcrun notarytool submit "dist/FileMap.dmg" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD" --wait
+    if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+        # Preferred: credentials stored in the login keychain by
+        # `xcrun notarytool store-credentials "$NOTARY_PROFILE" ...` —
+        # no password in env vars, shell history, or CI logs.
+        xcrun notarytool submit "dist/FileMap.dmg" --keychain-profile "$NOTARY_PROFILE" --wait
+    else
+        : "${APPLE_ID:?set APPLE_ID (or NOTARY_PROFILE)} ${TEAM_ID:?set TEAM_ID} ${APP_PASSWORD:?set APP_PASSWORD (app-specific password)}"
+        xcrun notarytool submit "dist/FileMap.dmg" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD" --wait
+    fi
     xcrun stapler staple "dist/FileMap.dmg"
+    xcrun stapler validate "dist/FileMap.dmg"
     echo "notarized + stapled: Gatekeeper should accept silently"
 else
     echo "NOTE: not notarized. To publish without the Gatekeeper warning:"
     echo "  1) Enroll in Apple Developer Program (99 USD/yr) and install a 'Developer ID Application' cert"
-    echo "  2) CODESIGN_IDENTITY='Developer ID Application: …' NOTARIZE=1 APPLE_ID=… TEAM_ID=… APP_PASSWORD=… $0"
+    echo "  2) NOTARIZE=1 NOTARY_PROFILE=filemap-notary $0   (after: xcrun notarytool store-credentials filemap-notary …)"
 fi
 
 ls -lh dist/
