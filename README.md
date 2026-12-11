@@ -25,7 +25,7 @@ on-disk size, and modified/created timestamps — and manage it:
 
 ## Install
 
-Prebuilt assets are attached to each [GitHub Release](../../releases)
+Prebuilt assets are attached to each [GitHub Release](https://github.com/AiGigsme/filemap/releases)
 (tag-driven workflow: DMG + Linux tarball + Windows zip + checksums):
 
 - **macOS:** open `FileMap-macOS.dmg`, drag `FileMap.app` to Applications.
