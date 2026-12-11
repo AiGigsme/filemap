@@ -720,6 +720,52 @@ pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// Trash with platform semantics: Recycle Bin on Windows, `~/.Trash`
+/// elsewhere. The returned path is where the item went (display only).
+pub fn trash_path_default(path: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        send_to_recycle_bin(path)?;
+        Ok(PathBuf::from("Recycle Bin"))
+    }
+    #[cfg(not(windows))]
+    {
+        trash_path(path, &default_trash_dir())
+    }
+}
+
+#[cfg(windows)]
+fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
+    let md = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let is_dir = md.file_type().is_dir();
+    let script = if is_dir {
+        "Add-Type -AssemblyName Microsoft.VisualBasic; \
+         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:FILEMAP_SRC, \
+         [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, \
+         [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)"
+    } else {
+        "Add-Type -AssemblyName Microsoft.VisualBasic; \
+         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:FILEMAP_SRC, \
+         [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, \
+         [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)"
+    };
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("FILEMAP_SRC", path)
+        .output()
+        .map_err(|e| format!("run powershell for Recycle Bin: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "send {} to Recycle Bin failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
 pub fn default_trash_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
@@ -854,13 +900,15 @@ pub fn copy_recursive(src: &Path, dest: &Path) -> Result<(), String> {
     if ft.is_symlink() {
         let target = fs::read_link(src).map_err(|e| e.to_string())?;
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, dest).map_err(|e| e.to_string())?;
+        {
+            std::os::unix::fs::symlink(&target, dest).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         #[cfg(not(unix))]
         {
             let _ = target;
             return Err("symlink copy unsupported here".into());
         }
-        return Ok(());
     }
     if ft.is_dir() {
         fs::create_dir(dest).map_err(|e| e.to_string())?;
@@ -1344,6 +1392,22 @@ mod tests {
         let res3 = scan(root, ScanSettings::default(), &cancel3, &mut |_| {}).unwrap();
         assert!(!res3.partial);
         assert_eq!(res3.stats.files, 10);
+    }
+
+    #[test]
+    fn trash_default_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("victim.txt");
+        write_file(&p, b"bye");
+        let dest = trash_path_default(&p).unwrap();
+        assert!(!p.exists(), "original must be gone after trash");
+        #[cfg(windows)]
+        assert_eq!(dest, PathBuf::from("Recycle Bin"));
+        #[cfg(not(windows))]
+        {
+            assert!(dest.exists(), "trashed copy should exist under ~/.Trash");
+            let _ = fs::remove_file(&dest); // don't leave test litter in the real Trash
+        }
     }
 
     #[test]
