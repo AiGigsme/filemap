@@ -1,0 +1,43 @@
+name: FileMap
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux GUI dependencies (rfd/gtk + winit)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev
+      - name: Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test
+      - name: Build (release)
+        run: cargo build --release
+      - name: Smoke (headless)
+        shell: bash
+        run: |
+          BIN=target/release/filemap
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          "$BIN" --version
+          "$BIN" --self-test-scan . 1
+          "$BIN" --help >/dev/null
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: filemap-${{ matrix.os }}
+          path: |
+            target/release/filemap
+            target/release/filemap.exe
+          if-no-files-found: error

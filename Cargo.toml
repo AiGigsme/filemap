@@ -1,0 +1,31 @@
+[package]
+name = "filemap"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Visual disk & file manager: treemap by size, permissions, hidden files, full file operations"
+license = "MIT"
+
+[[bin]]
+name = "filemap"
+path = "src/main.rs"
+
+[lib]
+name = "filemap"
+path = "src/lib.rs"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu"] }
+egui = "0.38.0"
+libc = "0.2"
+rfd = "0.17.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,607 @@
+//! Delete/archive advisor: classifies scanned files with evidence so a
+//! non-expert can tell "safe to remove" from "leave it alone".
+//!
+//! Every verdict carries human-readable reasons. Rules are ordered —
+//! hard protections (system paths, app bundles, currently-open files)
+//! always win over delete/archive hints. Duplicate detection groups by
+//! size first, then a streaming content hash, so obviously-different
+//! files are never hashed.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::model::content_hash;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Verdict {
+    /// Regenerable / redundant — safe to move to Trash.
+    Delete,
+    /// Worth keeping, but zipping it away frees space / declutters.
+    Archive,
+    /// Uncertain — inspect manually, no one-click action offered.
+    Caution,
+    /// Protected by a rule (system, app bundle, in use, toolchain).
+    Keep,
+}
+
+impl Verdict {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Verdict::Delete => "Safe to delete",
+            Verdict::Archive => "Safe to archive",
+            Verdict::Caution => "Caution — review",
+            Verdict::Keep => "Keep (protected)",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AnalyzerFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub allocated: u64,
+    pub mtime: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+    pub allocated: u64,
+    pub age_days: Option<i64>,
+    pub verdict: Verdict,
+    pub reasons: Vec<String>,
+    /// For duplicates: the copy kept, if this one is redundant.
+    pub duplicate_of: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Analysis {
+    pub candidates: Vec<Candidate>,
+    /// Protected files that were large enough to matter (for the summary).
+    pub kept_count: usize,
+    pub kept_bytes: u64,
+    pub delete_bytes: u64,
+    pub archive_bytes: u64,
+}
+
+pub struct AnalyzerOpts {
+    /// Ignore files smaller than this (apparent bytes), except caches.
+    pub min_size: u64,
+    pub now: SystemTime,
+    /// Lower-cased names of installed apps (from /Applications).
+    pub installed_apps: Vec<String>,
+    /// Max number of candidates to ask the in-use checker about.
+    pub max_in_use_checks: usize,
+}
+
+impl Default for AnalyzerOpts {
+    fn default() -> Self {
+        Self {
+            min_size: 50 * 1024 * 1024,
+            now: SystemTime::now(),
+            installed_apps: model_installed_apps(),
+            max_in_use_checks: 200,
+        }
+    }
+}
+
+/// Names of apps in /Applications, lower-cased, ".app" stripped.
+pub fn model_installed_apps() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/Applications") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            out.push(name.trim_end_matches(".app").to_string());
+        }
+    }
+    out
+}
+
+const SYSTEM_PREFIXES: [&str; 8] = [
+    "/System/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/cores/",
+    "/private/etc/",
+    "/private/var/db/",
+    "/Library/Apple/",
+];
+
+pub fn is_system_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    SYSTEM_PREFIXES.iter().any(|p| s.starts_with(p)) || s == "/System" || s == "/usr"
+}
+
+/// Any path component ending in `.app` (file lives inside an app bundle).
+pub fn inside_app_bundle(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"))
+}
+
+fn age_days(now: SystemTime, mtime: Option<SystemTime>) -> Option<i64> {
+    let m = mtime?;
+    match now.duration_since(m) {
+        Ok(d) => Some((d.as_secs() / 86_400) as i64),
+        Err(_) => Some(0),
+    }
+}
+
+fn ext_of(path: &Path) -> String {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+fn has_component(path: &Path, needle: &str) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().to_string_lossy() == needle)
+}
+
+fn path_str(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Why a file is protected (Keep), if any hard rule applies.
+pub fn protected_reason(path: &Path) -> Option<String> {
+    if is_system_path(path) {
+        return Some("system location — part of macOS, never delete by hand".into());
+    }
+    if inside_app_bundle(path) {
+        return Some("inside an app bundle (.app) — part of an installed program".into());
+    }
+    let s = path_str(path);
+    for (needle, label) in [
+        ("/.rustup/", "Rust toolchain (~/.rustup)"),
+        ("/.cargo/registry/", "Rust cargo registry cache of crates in use by builds"),
+        ("/site-packages/", "Python packages a program imports"),
+        ("/dist-packages/", "Python packages a program imports"),
+        // Content-addressed model stores: the hash IS the filename, and
+        // manifests/other models may share the same blob. Deleting (or
+        // zipping away) an individual blob corrupts the owning app.
+        (
+            "/.ollama/models/blobs/",
+            "Ollama model blob (named by its SHA-256) — remove whole models with `ollama rm <model>`, never delete blobs by hand",
+        ),
+        (
+            "/.ollama/models/manifests/",
+            "Ollama model manifest (points at model blobs) — remove the model with `ollama rm <model>`",
+        ),
+        (
+            "/huggingface/hub/",
+            "Hugging Face cache blob (managed by the HF cache) — remove whole model folders / `huggingface-cli delete-cache`, not individual blobs",
+        ),
+        (
+            "/.magnitude/models/",
+            "Magnitude model-store blob — remove models through the Magnitude app/cache, not blob by blob",
+        ),
+        (
+            "/.lmstudio/models/",
+            "LM Studio model file — remove it from LM Studio (or delete the whole model folder)",
+        ),
+        ("/_lima/_disks/", "Lima/Colima VM disk image — manage with `colima delete`/prune, never by hand"),
+        ("/vm_bundles/", "app VM bundle disk (e.g. Claude desktop VM) — managed by that app"),
+        ("/com.docker.docker/", "Docker Desktop VM disk — manage via Docker Desktop/prune"),
+    ] {
+        if s.contains(needle) {
+            return Some(label.to_string());
+        }
+    }
+    None
+}
+
+fn is_cache_path(path: &Path) -> Option<&'static str> {
+    let s = path_str(path);
+    if s.contains("/Library/Caches/") {
+        return Some("macOS app cache (~/Library/Caches) — apps regenerate it");
+    }
+    if s.contains("/.Trash/") {
+        return Some("already in the Trash");
+    }
+    for (comp, label) in [
+        (".cache", "tool cache directory (.cache)"),
+        ("__pycache__", "Python bytecode cache (__pycache__)"),
+        (".pytest_cache", "pytest cache"),
+        (".mypy_cache", "mypy cache"),
+        (".tox", "tox environments (regenerable)"),
+    ] {
+        if has_component(path, comp) {
+            return Some(label);
+        }
+    }
+    if has_component(path, "target")
+        && (has_component(path, "debug") || has_component(path, "release"))
+    {
+        return Some("Rust build output (target/debug|release) — `cargo build` regenerates it");
+    }
+    None
+}
+
+fn has_seq(path: &Path, a: &str, b: &str) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    comps.windows(2).any(|w| w[0] == a && w[1] == b)
+}
+
+/// Duplicate groups: (size, hash) -> paths. Only same-size files are hashed.
+fn duplicate_map(files: &[AnalyzerFile], min_hash_size: u64) -> BTreeMap<(u64, u64), Vec<PathBuf>> {
+    let mut by_size: BTreeMap<u64, Vec<&AnalyzerFile>> = BTreeMap::new();
+    for f in files {
+        if f.size >= min_hash_size {
+            by_size.entry(f.size).or_default().push(f);
+        }
+    }
+    let mut out: BTreeMap<(u64, u64), Vec<PathBuf>> = BTreeMap::new();
+    for (_size, group) in by_size {
+        if group.len() < 2 {
+            continue;
+        }
+        for f in group {
+            if let Some(h) = content_hash(&f.path) {
+                out.entry((f.size, h)).or_default().push(f.path.clone());
+            }
+        }
+    }
+    out.retain(|_, v| v.len() > 1);
+    out
+}
+
+fn installer_match(path: &Path, installed_apps: &[String]) -> Option<String> {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    for app in installed_apps {
+        if !app.is_empty() && stem.contains(app.as_str()) {
+            return Some(app.clone());
+        }
+    }
+    None
+}
+
+/// Classify every file. `in_use` returns process names holding the file
+/// open (production: `lsof`); it's consulted only for the largest
+/// delete/archive candidates, capped by `opts.max_in_use_checks`.
+pub fn analyze_files(
+    files: &[AnalyzerFile],
+    opts: &AnalyzerOpts,
+    in_use: &dyn Fn(&Path) -> Vec<String>,
+) -> Analysis {
+    let now = opts.now;
+    let dups = duplicate_map(files, 1_000_000);
+    // Which path is the "keeper" for each duplicate group: earliest
+    // mtime wins (the original predates the copy), then shortest path.
+    let mtime_of = |p: &Path| -> Option<SystemTime> {
+        files.iter().find(|f| &f.path == p).and_then(|f| f.mtime)
+    };
+    let mut keeper_of: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for (_k, group) in &dups {
+        let mut sorted = group.clone();
+        sorted.sort_by(|a, b| {
+            mtime_of(a)
+                .cmp(&mtime_of(b))
+                .then_with(|| a.as_os_str().len().cmp(&b.as_os_str().len()))
+        });
+        if let Some(keeper) = sorted.first() {
+            for extra in sorted.iter().skip(1) {
+                keeper_of.insert(extra.clone(), keeper.clone());
+            }
+        }
+    }
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for f in files {
+        let age = age_days(now, f.mtime);
+        let age_txt = match age {
+            Some(d) => format!("not modified for {d} days"),
+            None => "modification time unknown".into(),
+        };
+        let big_enough = f.size >= opts.min_size;
+        let mut verdict: Option<Verdict> = None;
+        let mut reasons: Vec<String> = Vec::new();
+        let mut duplicate_of: Option<PathBuf> = None;
+
+        if let Some(why) = protected_reason(&f.path) {
+            verdict = Some(Verdict::Keep);
+            reasons.push(why);
+        } else if let Some(why) = is_cache_path(&f.path) {
+            verdict = Some(Verdict::Delete);
+            reasons.push(why.into());
+        } else if let Some(keeper) = keeper_of.get(&f.path) {
+            verdict = Some(Verdict::Delete);
+            duplicate_of = Some(keeper.clone());
+            reasons.push(format!(
+                "identical duplicate (same size + content hash) of {}",
+                keeper.display()
+            ));
+            reasons.push("this copy is redundant — the original is kept".into());
+        } else if ["dmg", "pkg", "iso", "msi"].contains(&ext_of(&f.path).as_str()) {
+            let installed = installer_match(&f.path, &opts.installed_apps);
+            if let Some(app) = installed {
+                verdict = Some(Verdict::Delete);
+                reasons.push(format!(
+                    "installer image, and “{app}” is already installed in /Applications"
+                ));
+            } else if big_enough && age.map(|d| d >= 90).unwrap_or(false) {
+                verdict = Some(Verdict::Archive);
+                reasons.push(format!("installer image, {age_txt} — zip it away or delete"));
+            } else if big_enough {
+                verdict = Some(Verdict::Caution);
+                reasons.push("installer image, but the app was not found in /Applications — it may still be waiting to be installed".into());
+            }
+        } else if has_component(&f.path, "node_modules") {
+            if big_enough {
+                verdict = Some(if age.map(|d| d >= 90).unwrap_or(false) {
+                    Verdict::Archive
+                } else {
+                    Verdict::Caution
+                });
+                reasons.push(format!(
+                    "node_modules (regenerable with `npm install`), {age_txt}"
+                ));
+            }
+        } else if has_component(&f.path, ".venv") || has_component(&f.path, "venv") {
+            if big_enough {
+                verdict = Some(if age.map(|d| d >= 180).unwrap_or(false) {
+                    Verdict::Archive
+                } else {
+                    Verdict::Caution
+                });
+                reasons.push(format!("Python virtual-env (recreatable), {age_txt}"));
+            }
+        } else if has_component(&f.path, ".next")
+            || has_seq(&f.path, "build", "Release")
+            || has_component(&f.path, "dist")
+        {
+            if big_enough {
+                verdict = Some(if age.map(|d| d >= 90).unwrap_or(false) {
+                    Verdict::Archive
+                } else {
+                    Verdict::Caution
+                });
+                reasons.push(format!("build output folder, {age_txt}"));
+            }
+        } else if ext_of(&f.path) == "log" {
+            if age.map(|d| d >= 90).unwrap_or(false) && f.size >= 1_000_000 {
+                verdict = Some(Verdict::Delete);
+                reasons.push(format!("old log file, {age_txt}"));
+            }
+        } else if looks_like_backup(&f.path) && big_enough {
+            verdict = Some(Verdict::Archive);
+            reasons.push(format!(
+                "looks like a backup/copy (name suggests it), {age_txt} — archive or trash after a glance"
+            ));
+        } else if big_enough {
+            let in_downloads = has_component(&f.path, "Downloads")
+                || has_component(&f.path, "Desktop");
+            match age {
+                Some(d) if d >= 365 => {
+                    verdict = Some(Verdict::Archive);
+                    reasons.push(format!(
+                        "large and untouched for {d} days — archive it (zip) to reclaim the space without losing it"
+                    ));
+                }
+                Some(d) if d >= 180 && in_downloads => {
+                    verdict = Some(Verdict::Archive);
+                    reasons.push(format!(
+                        "old download, untouched for {d} days — archive or delete"
+                    ));
+                }
+                Some(d) if d >= 180 => {
+                    verdict = Some(Verdict::Archive);
+                    reasons.push(format!(
+                        "no specific rule matched; large and untouched for {d} days — inspect, then archive if you don't need it handy"
+                    ));
+                }
+                Some(d) if d < 30 => {
+                    verdict = Some(Verdict::Caution);
+                    reasons.push(format!(
+                        "large but used recently ({d}d ago) — leave it alone for now"
+                    ));
+                }
+                _ => {
+                    verdict = Some(Verdict::Caution);
+                    reasons.push(
+                        "large, no rule matched — inspect before touching it".into(),
+                    );
+                }
+            }
+        }
+
+        let Some(v) = verdict else { continue };
+        candidates.push(Candidate {
+            name: f.path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| f.path.display().to_string()),
+            path: f.path.clone(),
+            size: f.size,
+            allocated: f.allocated,
+            age_days: age,
+            verdict: v,
+            reasons,
+            duplicate_of,
+        });
+    }
+
+    // In-use check (the "not part of a program / not in use" guarantee):
+    // biggest delete/archive candidates first, capped.
+    let mut to_check: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c.verdict, Verdict::Delete | Verdict::Archive))
+        .map(|(i, _)| i)
+        .collect();
+    to_check.sort_by_key(|&i| std::cmp::Reverse(candidates[i].size));
+    to_check.truncate(opts.max_in_use_checks);
+    for i in to_check {
+        let users = in_use(&candidates[i].path);
+        if !users.is_empty() {
+            candidates[i].verdict = Verdict::Keep;
+            candidates[i].reasons = vec![format!(
+                "currently open by: {} — in use right now, don't touch it",
+                users.join(", ")
+            )];
+        }
+    }
+
+    // Sort: verdict group, then largest first.
+    candidates.sort_by(|a, b| {
+        a.verdict
+            .cmp(&b.verdict)
+            .then_with(|| b.size.cmp(&a.size))
+    });
+    let mut out = Analysis::default();
+    for c in candidates {
+        match c.verdict {
+            Verdict::Keep => {
+                out.kept_count += 1;
+                out.kept_bytes = out.kept_bytes.saturating_add(c.size);
+            }
+            Verdict::Delete => out.delete_bytes = out.delete_bytes.saturating_add(c.size),
+            Verdict::Archive => out.archive_bytes = out.archive_bytes.saturating_add(c.size),
+            Verdict::Caution => {}
+        }
+        out.candidates.push(c);
+    }
+    let _ = Duration::ZERO;
+    out
+}
+
+fn looks_like_backup(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    name.contains(".bak")
+        || name.contains(" backup")
+        || name.contains("-backup")
+        || name.contains(" copy")
+        || name.contains("_copy")
+        || name.contains(" (1)")
+        || name.contains(" (2)")
+        || name.ends_with("~")
+        || name.contains(".old")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn file(path: &Path, bytes: &[u8], age_days: i64) -> AnalyzerFile {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(bytes).unwrap();
+        let now = SystemTime::now();
+        AnalyzerFile {
+            path: path.to_path_buf(),
+            size: bytes.len() as u64,
+            allocated: bytes.len() as u64,
+            mtime: Some(now - Duration::from_secs((age_days.max(0) as u64) * 86_400)),
+        }
+    }
+
+    fn opts(now_age: i64) -> AnalyzerOpts {
+        AnalyzerOpts {
+            min_size: 10,
+            now: SystemTime::now() + Duration::from_secs((now_age.max(0) as u64) * 86_400),
+            installed_apps: vec!["foo".into()],
+            max_in_use_checks: 50,
+        }
+    }
+
+    fn find<'a>(a: &'a Analysis, name: &str) -> Option<&'a Candidate> {
+        a.candidates.iter().find(|c| c.name == name)
+    }
+
+    #[test]
+    fn cache_and_duplicates_and_installer() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let files = vec![
+            file(&r.join("proj/__pycache__/m.pyc"), b"12345678901234567890", 5),
+            file(&r.join("Downloads/Foo-1.2.dmg"), b"installer-bytes-here!!", 10),
+            file(&r.join("a/report.pdf"), &vec![b'x'; 1_000_001], 400),
+            file(&r.join("Downloads/report (1).pdf"), &vec![b'x'; 1_000_001], 2),
+            file(&r.join("old/movie.mp4"), b"1234567890", 500),
+            file(&r.join("new/big.zip"), b"1234567890abc", 1),
+            file(&r.join("MyApp.app/Contents/MacOS/myapp"), b"binary-binary!!", 900),
+        ];
+        let a = analyze_files(&files, &opts(0), &|_| Vec::new());
+        assert_eq!(find(&a, "m.pyc").unwrap().verdict, Verdict::Delete);
+        let dmg = find(&a, "Foo-1.2.dmg").unwrap();
+        assert_eq!(dmg.verdict, Verdict::Delete, "reasons: {:?}", dmg.reasons);
+        // Identical pdfs: the Downloads copy is the redundant one.
+        let dup = find(&a, "report (1).pdf").unwrap();
+        assert_eq!(dup.verdict, Verdict::Delete);
+        assert!(dup.duplicate_of.is_some());
+        let orig = find(&a, "report.pdf").unwrap();
+        assert_ne!(orig.verdict, Verdict::Delete);
+        assert_eq!(find(&a, "movie.mp4").unwrap().verdict, Verdict::Archive);
+        assert_eq!(find(&a, "big.zip").unwrap().verdict, Verdict::Caution);
+        assert_eq!(find(&a, "myapp").unwrap().verdict, Verdict::Keep);
+    }
+
+    #[test]
+    fn in_use_protects_otherwise_deletable() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let files = vec![file(&r.join("proj/__pycache__/m.pyc"), b"1234567890", 5)];
+        let a = analyze_files(&files, &opts(0), &|_| vec!["Code".to_string()]);
+        let c = find(&a, "m.pyc").unwrap();
+        assert_eq!(c.verdict, Verdict::Keep);
+        assert!(c.reasons[0].contains("Code"));
+        assert!(a.delete_bytes == 0 && a.kept_count == 1);
+    }
+
+    #[test]
+    fn uninstalled_installer_is_not_safe_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let files = vec![file(&r.join("Downloads/Zed-0.1.dmg"), b"1234567890ab", 5)];
+        let a = analyze_files(&files, &opts(0), &|_| Vec::new());
+        assert_eq!(find(&a, "Zed-0.1.dmg").unwrap().verdict, Verdict::Caution);
+    }
+
+    #[test]
+    fn system_and_toolchain_paths_protected() {
+        assert!(is_system_path(Path::new("/System/Library/CoreServices/x")));
+        assert!(is_system_path(Path::new("/usr/bin/foo")));
+        assert!(!is_system_path(Path::new("/Users/x/Downloads/foo")));
+        assert!(protected_reason(Path::new("/Users/x/.rustup/toolchains/y")).is_some());
+        assert!(protected_reason(Path::new("/Applications/Foo.app/Contents/x")).is_some());
+        assert!(protected_reason(Path::new("/Users/x/Documents/notes.txt")).is_none());
+        // Content-addressed model stores + VM disks from real scans:
+        for p in [
+            "/Users/x/.ollama/models/blobs/sha256-30e51a7cb1cf1333b9e298b90b4c7790fe2572d8736b002482a0ac96328a2ffb",
+            "/Users/x/.cache/huggingface/hub/models--m--x/blobs/abc123",
+            "/Users/x/.magnitude/models/hub/models--m--x/blobs/lfs-sha256-69820c02ec",
+            "/Users/x/.lmstudio/models/pub/model/file.gguf",
+            "/Users/x/.colima/_lima/_disks/colima/datadisk",
+            "/Users/x/Library/Application Support/Claude/vm_bundles/claudevm.bundle/rootfs.img",
+        ] {
+            assert!(protected_reason(Path::new(p)).is_some(), "not protected: {p}");
+        }
+    }
+
+    #[test]
+    fn totals_add_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let files = vec![
+            file(&r.join("__pycache__/a.pyc"), b"1234567890", 1),
+            file(&r.join("old/b.mp4"), b"1234567890", 800),
+        ];
+        let a = analyze_files(&files, &opts(0), &|_| Vec::new());
+        assert_eq!(a.delete_bytes, 10);
+        assert_eq!(a.archive_bytes, 10);
+    }
+}
