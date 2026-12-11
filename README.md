@@ -124,8 +124,8 @@ max entries, default 1M, protects memory on pathological trees), an
 update checker (Settings → update check URL expects JSON
 `{version,url,notes}`; downloads/installs stay manual clicks), and
 cross-platform CI (`.github/workflows/filemap.yml`: macOS/Linux/Windows
-build + tests + headless smoke; first run on a real remote is still
-pending since this workspace has no git remote).
+build + tests + headless smoke — all three green on GitHub Actions;
+the Linux job is why eframe enables `x11`/`wayland` features there).
 
 Remaining gaps (honest list): notarization needs your paid Developer ID
 (see above); whole-home first scans can still take tens of seconds on
