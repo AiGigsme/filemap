@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FileMap
+GenericName=Disk & File Manager
+Comment=Visual disk usage treemap, permissions inspector, cleanup analyzer and Ollama manager
+Exec=filemap %F
+Icon=filemap
+Terminal=false
+Categories=System;FileTools;
+MimeType=inode/directory;
+StartupNotify=true

@@ -17,9 +17,25 @@ on-disk size, and modified/created timestamps — and manage it:
 - **Chmod**: nine r/w/x checkboxes (owner/group/other), setuid/setgid/
   sticky bits preserved; applied immediately
 - **Hidden flag** toggle (`chflags hidden/nohidden` on macOS)
-- **Move to Trash** (undoable, `~/.Trash`, unique names) or
-  **Delete permanently** — both behind a confirmation dialog; deleting
-  `/` is refused. `Delete` key also opens the Trash confirmation.
+- **Move to Trash** (undoable — `~/.Trash` on macOS/Linux, Recycle Bin on
+  Windows) or **Delete permanently** (extra confirmation checkbox) — both
+  behind a confirmation dialog; deleting `/` is refused. On Windows the
+  Unix chmod/hidden-flag editor is replaced by an explanation (ACLs live
+  in Explorer Properties → Security). `Delete` key opens Trash confirmation.
+
+## Install
+
+Prebuilt assets are attached to each [GitHub Release](../../releases)
+(tag-driven workflow: DMG + Linux tarball + Windows zip + checksums):
+
+- **macOS:** open `FileMap-macOS.dmg`, drag `FileMap.app` to Applications.
+  Ad-hoc signed (not yet notarized) — first launch: right-click → Open.
+- **Linux:** extract `filemap-linux-x86_64.tar.gz`, run `./filemap`
+  (needs GTK/Wayland or X11 runtime libs). Desktop entry + icon included.
+- **Windows:** extract `filemap-windows-x86_64.zip`, run `filemap.exe`
+  (unsigned — SmartScreen: More info → Run anyway).
+- **From source:** `cargo build --release` (Rust ≥1.85), binary in
+  `target/release/`.
 
 ## Views
 
@@ -130,13 +146,14 @@ the Linux job is why eframe enables `x11`/`wayland` features there).
 Remaining gaps (honest list): notarization needs your paid Developer ID
 (see above); whole-home first scans can still take tens of seconds on
 cold caches (progress + Cancel shown, partial tree kept); Linux/Windows
-binaries are CI-built but only macOS has been run by hand; updates are
-check-and-open-download-page, not silent auto-install (by design).
+binaries are CI-built and GUI-startup-smoked headlessly, but only macOS
+has been hand-run interactively; updates are check-and-open-download-page,
+not silent auto-install (by design).
 
 ## Test
 
 ```bash
-cargo test   # 28 tests: treemap areas, perms, formatting, scan (hidden/symlink/
+cargo test   # 29 tests: treemap areas, perms, formatting, scan (hidden/symlink/
              # sizes, >200 error counting, partial-on-cancel/entry-limit),
              # file ops in temp dirs, analyzer verdicts, Ollama HTTP/tag/chat-model
              # picking, update JSON/version compare
