@@ -30,9 +30,11 @@ Prebuilt assets are attached to each [GitHub Release](https://github.com/AiGigsm
 
 - **macOS:** open `FileMap-macOS.dmg`, drag `FileMap.app` to Applications.
   Ad-hoc signed (not yet notarized) — first launch: right-click → Open.
-- **Linux:** extract `filemap-linux-x86_64.tar.gz`, run `./filemap`
-  (needs GTK/Wayland or X11 runtime libs). Desktop entry + icon included.
-- **Windows:** extract `filemap-windows-x86_64.zip`, run `filemap.exe`
+- **Linux:** `sudo apt install ./filemap_<ver>_linux-x86_64.deb`, or extract
+  `filemap-linux-x86_64.tar.gz` and run `./filemap` (needs GTK/Wayland or
+  X11 runtime libs). Desktop entry + icon included in both.
+- **Windows:** run `FileMap-Windows-Setup.exe` (installer), or extract
+  `filemap-windows-x86_64.zip` and run `filemap.exe` portably
   (unsigned — SmartScreen: More info → Run anyway).
 - **From source:** `cargo build --release` (Rust ≥1.85), binary in
   `target/release/`.
@@ -44,7 +46,9 @@ Prebuilt assets are attached to each [GitHub Release](https://github.com/AiGigsm
   a folder drills in, double-click a file opens it. Hidden files dimmed.
 - **📃 Files** — full table (name, size, % of root, type, modified,
   permissions, owner, hidden) sortable by name/size/modified/permissions,
-  with text filter. Renders the first 3000 matches; refine to see more.
+  with text filter and ☑ multi-select bulk actions (Trash / Archive+Trash /
+  Delete permanently, all confirmed, children-before-parents). Renders the
+  first 3000 matches; refine to see more.
 - **⬆ Largest** — biggest files in the current folder with proportional bars.
 - **🧩 Types** — size by extension; click to filter map/lists by a type.
 - **🧹 Analyzer** — cleanup advice with evidence: **Safe to delete**
@@ -153,7 +157,7 @@ not silent auto-install (by design).
 ## Test
 
 ```bash
-cargo test   # 29 tests: treemap areas, perms, formatting, scan (hidden/symlink/
+cargo test   # 30 tests: treemap areas, perms, formatting, scan (hidden/symlink/
              # sizes, >200 error counting, partial-on-cancel/entry-limit),
              # file ops in temp dirs, analyzer verdicts, Ollama HTTP/tag/chat-model
              # picking, update JSON/version compare

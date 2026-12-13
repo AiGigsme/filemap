@@ -1,6 +1,6 @@
 [package]
 name = "filemap"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.85"
 description = "Visual disk & file manager: treemap by size, permissions, hidden files, full file operations"

@@ -62,10 +62,33 @@ jobs:
           cp target/release/filemap release-assets/staging/
           cp README.md LICENSE assets/filemap.desktop assets/filemap.png release-assets/staging/
           tar -czf release-assets/filemap-linux-x86_64.tar.gz -C release-assets/staging .
+      - name: Package deb
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ROOT=release-assets/deb-root
+          mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/share/applications" "$ROOT/usr/share/icons/hicolor/512x512/apps" "$ROOT/usr/share/doc/filemap"
+          cp target/release/filemap "$ROOT/usr/bin/"
+          cp assets/filemap.desktop "$ROOT/usr/share/applications/"
+          cp assets/filemap.png "$ROOT/usr/share/icons/hicolor/512x512/apps/"
+          cp README.md LICENSE "$ROOT/usr/share/doc/filemap/"
+          cat > "$ROOT/DEBIAN/control" <<EOF
+          Package: filemap
+          Version: $VERSION
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: FileMap contributors
+          Depends: libgtk-3-0 (>= 3.24), libx11-6, libwayland-client0, libxkbcommon0, libxcb1, libxcb-cursor0
+          Description: Visual disk & file manager
+           Treemap disk-usage map, permissions inspector, cleanup analyzer, Ollama manager and local AI advisor.
+          EOF
+          dpkg-deb --root-owner-group --build "$ROOT" "release-assets/filemap_${VERSION}_linux-x86_64.deb"
       - uses: actions/upload-artifact@v4
         with:
           name: asset-linux
-          path: release-assets/filemap-linux-x86_64.tar.gz
+          path: |
+            release-assets/filemap-linux-x86_64.tar.gz
+            release-assets/filemap_*_linux-x86_64.deb
           if-no-files-found: error
 
   windows:
@@ -83,10 +106,18 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force release-assets | Out-Null
           Compress-Archive -Path target/release/filemap.exe, README.md -DestinationPath release-assets/filemap-windows-x86_64.zip
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          & "C:\Program Files (x86)\NSIS\makensis.exe" packaging\filemap.nsi
+          Copy-Item packaging\FileMap-Windows-Setup.exe release-assets\
       - uses: actions/upload-artifact@v4
         with:
           name: asset-windows
-          path: release-assets/filemap-windows-x86_64.zip
+          path: |
+            release-assets/filemap-windows-x86_64.zip
+            release-assets/FileMap-Windows-Setup.exe
           if-no-files-found: error
 
   release:
@@ -104,7 +135,7 @@ jobs:
           URL="https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}/FileMap-macOS.dmg"
           jq -n --arg version "$VERSION" --arg url "$URL" --arg notes "FileMap $VERSION — see the release notes for platform install instructions." \
             '{version: $version, url: $url, notes: $notes}' > assets/latest.json
-          cd assets && sha256sum FileMap-macOS.dmg filemap-linux-x86_64.tar.gz filemap-windows-x86_64.zip latest.json > SHA256SUMS.txt
+          cd assets && sha256sum FileMap-macOS.dmg filemap-linux-x86_64.tar.gz filemap_${VERSION}_linux-x86_64.deb filemap-windows-x86_64.zip FileMap-Windows-Setup.exe latest.json > SHA256SUMS.txt
           ls -lh
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -115,8 +146,8 @@ jobs:
             ## Install
 
             - **macOS:** open `FileMap-macOS.dmg`, drag `FileMap.app` to Applications. First launch may show a Gatekeeper warning (ad-hoc signed, not yet notarized) — right-click the app → Open, or run `xattr -dr com.apple.quarantine /Applications/FileMap.app` once.
-            - **Linux:** extract `filemap-linux-x86_64.tar.gz`, run `./filemap`. Optional desktop integration: copy `filemap.desktop` + `filemap.png` to your local applications/icons dirs. Needs GTK/Wayland or X11 libraries at runtime.
-            - **Windows:** extract `filemap-windows-x86_64.zip`, run `filemap.exe`. SmartScreen may warn (unsigned) — More info → Run anyway.
+            - **Linux:** install the `.deb` (`sudo apt install ./filemap_*_linux-x86_64.deb`) or extract `filemap-linux-x86_64.tar.gz` and run `./filemap`. Needs GTK/Wayland or X11 libraries at runtime.
+            - **Windows:** run `FileMap-Windows-Setup.exe` (installer with shortcuts + uninstaller), or extract `filemap-windows-x86_64.zip` and run `filemap.exe` portably. SmartScreen may warn (unsigned) — More info → Run anyway.
 
             Verify downloads with `SHA256SUMS.txt`. The in-app update checker (⚙ Settings) reads `latest.json` from the newest release.
           files: assets/*
