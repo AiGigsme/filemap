@@ -15,7 +15,7 @@ name = "filemap"
 path = "src/lib.rs"
 
 [dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu"] }
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "glow"] }
 egui = "0.38.0"
 libc = "0.2"
 rfd = "0.17.2"
@@ -35,4 +35,4 @@ strip = true
 # NOTE: this target table must stay after [dependencies] or the entries above
 # it get swallowed into the target table.
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "x11", "wayland"] }
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "glow", "x11", "wayland"] }

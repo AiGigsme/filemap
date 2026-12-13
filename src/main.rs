@@ -1370,12 +1370,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auto_scan = explicit.is_some();
     let initial = explicit.map(PathBuf::from).unwrap_or_else(home_path);
 
+    // wgpu fails outright on some low-memory GPUs (found on a Jetson Nano:
+    // NvMap allocation OutOfMemory at device creation). Fall back to the
+    // OpenGL (glow) renderer instead of exiting.
+    match run_gui(initial.clone(), auto_scan, eframe::Renderer::Wgpu) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("FileMap: wgpu renderer failed ({e}); falling back to OpenGL (glow)");
+            run_gui(initial, auto_scan, eframe::Renderer::Glow)?;
+            Ok(())
+        }
+    }
+}
+
+fn run_gui(
+    initial: PathBuf,
+    auto_scan: bool,
+    renderer: eframe::Renderer,
+) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FileMap — Disk & File Manager")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1000.0, 650.0]),
-        renderer: eframe::Renderer::Wgpu,
+        renderer,
         ..Default::default()
     };
     eframe::run_native(
@@ -1390,8 +1408,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cc.egui_ctx.set_visuals(visuals);
             Ok(Box::new(FileMapApp::new(initial, auto_scan)))
         }),
-    )?;
-    Ok(())
+    )
 }
 
 fn print_help() {
