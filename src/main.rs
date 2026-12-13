@@ -29,7 +29,8 @@ use filemap::model::{
     disk_space, duplicate_path, fmt_time, human_size, largest_files, mode_to_perm9, open_by,
     open_path, perm9_to_mode, perm_string, perm_string_full, read_text_file, remove_from_tree,
     rename_path, reveal_path, rewrite_paths, save_text_file, scan, scan_subtree, set_hidden_flag,
-    set_permissions_mode, trash_path_default, Kind, Node, ScanResult, ScanSettings,
+    set_permissions_mode, sort_for_removal, trash_path_default, Kind, Node, ScanResult,
+    ScanSettings,
 };
 use filemap::ollama::{
     age_days as ollama_age_days, cleanup_candidates, default_base, ollama_store_bytes,
@@ -151,6 +152,9 @@ enum Confirm {
     Trash(PathBuf),
     Permanent(PathBuf),
     ArchiveTrash(PathBuf),
+    TrashMany(Vec<PathBuf>),
+    PermanentMany(Vec<PathBuf>),
+    ArchiveTrashMany(Vec<PathBuf>),
 }
 
 enum ScanMsg {
@@ -295,6 +299,9 @@ struct FileMapApp {
     update_rx: Option<std::sync::mpsc::Receiver<Result<Option<UpdateInfo>, String>>>,
     update_status: String,
     update_candidate: Option<UpdateInfo>,
+    /// Bulk-selection checkboxes in Files view (independent of the
+    /// single inspector selection).
+    checked: HashSet<PathBuf>,
 }
 
 fn home_path() -> PathBuf {
@@ -387,6 +394,7 @@ impl FileMapApp {
             update_rx: None,
             update_status: String::new(),
             update_candidate: None,
+            checked: HashSet::new(),
         };
         if auto_scan {
             app.start_scan();
@@ -481,6 +489,7 @@ impl FileMapApp {
                     self.error = None;
                     self.focus = r.root.path.clone();
                     self.selected = None;
+                    self.checked.clear();
                     self.perm_for = None;
                     self.result = Some(r);
                     self.generation += 1;
@@ -582,6 +591,8 @@ impl FileMapApp {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| path.to_path_buf());
         }
+        // Prune bulk checks at/under the removed path.
+        self.checked.retain(|p| !p.starts_with(path));
         self.refresh_stats();
     }
 
@@ -894,6 +905,97 @@ impl FileMapApp {
                 )),
             },
             Err(e) => self.set_error(e),
+        }
+    }
+
+    fn do_trash_many(&mut self, mut paths: Vec<PathBuf>) {
+        sort_for_removal(&mut paths);
+        let mut ok = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+        for p in &paths {
+            match trash_path_default(p) {
+                Ok(_) => {
+                    ok += 1;
+                    self.after_removed(p);
+                }
+                Err(e) => errs.push(format!("{}: {e}", p.display())),
+            }
+        }
+        if errs.is_empty() {
+            self.set_status(format!("Moved {ok} item(s) to Trash."));
+        } else {
+            self.set_error(format!(
+                "Moved {ok} to Trash; {} failed: {}",
+                errs.len(),
+                errs.join("; ")
+            ));
+        }
+    }
+
+    fn do_permanent_many(&mut self, mut paths: Vec<PathBuf>) {
+        sort_for_removal(&mut paths);
+        let mut ok = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+        for p in &paths {
+            match delete_permanent(p) {
+                Ok(()) => {
+                    ok += 1;
+                    self.after_removed(p);
+                }
+                Err(e) => errs.push(format!("{}: {e}", p.display())),
+            }
+        }
+        if errs.is_empty() {
+            self.set_status(format!("Permanently deleted {ok} item(s)."));
+        } else {
+            self.set_error(format!(
+                "Deleted {ok}; {} failed: {}",
+                errs.len(),
+                errs.join("; ")
+            ));
+        }
+    }
+
+    fn do_archive_trash_many(&mut self, mut paths: Vec<PathBuf>) {
+        sort_for_removal(&mut paths);
+        let dir = PathBuf::from(self.archive_dir.trim());
+        let mut ok = 0usize;
+        let mut skipped_dirs = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+        for p in &paths {
+            let is_file = self
+                .result
+                .as_ref()
+                .and_then(|r| r.root.find(p))
+                .map(|n| n.kind == Kind::File)
+                .unwrap_or(false);
+            if !is_file {
+                skipped_dirs += 1;
+                continue;
+            }
+            match archive_to_zip(p, &dir) {
+                Ok(zip) => match trash_path_default(p) {
+                    Ok(_) => {
+                        ok += 1;
+                        self.after_removed(p);
+                    }
+                    Err(e) => errs.push(format!(
+                        "{}: archived to {} but trash failed: {e}",
+                        p.display(),
+                        zip.display()
+                    )),
+                },
+                Err(e) => errs.push(format!("{}: {e}", p.display())),
+            }
+        }
+        let mut msg = format!("Archived {ok} file(s) (zip + original to Trash)");
+        if skipped_dirs > 0 {
+            msg.push_str(&format!("; skipped {skipped_dirs} folder(s) — archive folders manually"));
+        }
+        if errs.is_empty() {
+            self.set_status(msg);
+        } else {
+            self.set_error(format!("{msg}; {} failed: {}", errs.len(), errs.join("; ")));
         }
     }
 
@@ -1970,10 +2072,48 @@ impl FileMapApp {
             sort_btn(ui, self, SortKey::Modified, "Modified");
             sort_btn(ui, self, SortKey::Perms, "Permissions");
             ui.separator();
-            ui.label("double-click folder = drill in · double-click file = open");
+            ui.label("double-click folder = drill in · double-click file = open · ☑ = bulk select");
         });
+        // Bulk-action bar (appears once anything is checked).
+        if !self.checked.is_empty() {
+            let (count, total_size) = match &self.result {
+                Some(r) => {
+                    let mut c = 0usize;
+                    let mut s = 0u64;
+                    for p in &self.checked {
+                        if let Some(n) = r.root.find(p) {
+                            c += 1;
+                            s += n.map_size(self.settings.use_allocated);
+                        }
+                    }
+                    (c, s)
+                }
+                None => (0, 0),
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("☑ {count} selected · {}", human_size(total_size))).strong());
+                if ui.button("🗑 Trash…").clicked() {
+                    let v: Vec<PathBuf> = self.checked.iter().cloned().collect();
+                    self.confirm = Some(Confirm::TrashMany(v));
+                }
+                if ui.button("📦 Archive+Trash…").clicked() {
+                    let v: Vec<PathBuf> = self.checked.iter().cloned().collect();
+                    self.confirm = Some(Confirm::ArchiveTrashMany(v));
+                }
+                if ui.button("Delete permanently…").clicked() {
+                    let v: Vec<PathBuf> = self.checked.iter().cloned().collect();
+                    self.confirm_permanent_checked = false;
+                    self.confirm = Some(Confirm::PermanentMany(v));
+                }
+                if ui.button("Clear").clicked() {
+                    self.checked.clear();
+                }
+            });
+            ui.small("Bulk actions confirm first and list every path. Archive applies to files only (folders skipped).");
+        }
         let use_alloc_pre = self.settings.use_allocated;
         let selected_pre = self.selected.clone();
+        let checked_pre = self.checked.clone();
         let total_pre = self.root_total();
         let rows = self.flat_rows();
         let total_rows = rows.len();
@@ -1989,17 +2129,23 @@ impl FileMapApp {
         }
         let use_alloc = use_alloc_pre;
         let selected = selected_pre;
+        let checked = checked_pre;
         let total = total_pre;
         let mut activate: Option<(PathBuf, bool)> = None;
         let mut select: Option<PathBuf> = None;
+        let mut toggle_checked: Option<PathBuf> = None;
         ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("files_grid")
-                    .num_columns(8)
+                    .num_columns(9)
                     .striped(true)
                     .show(ui, |ui| {
                         for row in rows.iter().take(shown) {
+                            let mut is_checked = checked.contains(&row.path);
+                            if ui.checkbox(&mut is_checked, "").changed() {
+                                toggle_checked = Some(row.path.clone());
+                            }
                             let is_sel = selected.as_deref() == Some(row.path.as_path());
                             let icon = match row.kind {
                                 Kind::Dir => "📁",
@@ -2046,6 +2192,13 @@ impl FileMapApp {
                         }
                     });
             });
+        if let Some(p) = toggle_checked {
+            if self.checked.contains(&p) {
+                self.checked.remove(&p);
+            } else {
+                self.checked.insert(p);
+            }
+        }
         if let Some(p) = select {
             self.select(p);
         }
@@ -3192,6 +3345,34 @@ impl FileMapApp {
                 ),
                 false,
             ),
+            Confirm::TrashMany(v) => (
+                "Move to Trash?",
+                format!(
+                    "Move {} item(s) to the Trash? You can restore them from Trash/Finder.\n\n{}",
+                    v.len(),
+                    list_many(v)
+                ),
+                false,
+            ),
+            Confirm::PermanentMany(v) => (
+                "Delete permanently?",
+                format!(
+                    "PERMANENTLY delete {} item(s)?\nThis cannot be undone.\n\n{}",
+                    v.len(),
+                    list_many(v)
+                ),
+                true,
+            ),
+            Confirm::ArchiveTrashMany(v) => (
+                "Archive (zip) + move originals to Trash?",
+                format!(
+                    "Zip {} file(s) into {}\nthen move the originals to the Trash? (Folders in the selection are skipped.)\nYou keep the zips; originals stay restorable from Trash.\n\n{}",
+                    v.len(),
+                    self.archive_dir,
+                    list_many(v)
+                ),
+                false,
+            ),
         };
         let mut close = false;
         let mut act = false;
@@ -3208,13 +3389,16 @@ impl FileMapApp {
                     );
                 }
                 ui.horizontal(|ui| {
-                    let btn = if is_perm {
-                        egui::Button::new("Delete permanently")
-                            .fill(Color32::from_rgb(150, 55, 50))
-                    } else {
-                        egui::Button::new("Move to Trash")
-                            .fill(Color32::from_rgb(130, 90, 40))
+                    let (btn_label, btn_color) = match confirm {
+                        Confirm::Permanent(_) | Confirm::PermanentMany(_) => {
+                            ("Delete permanently", Color32::from_rgb(150, 55, 50))
+                        }
+                        Confirm::ArchiveTrash(_) | Confirm::ArchiveTrashMany(_) => {
+                            ("Archive + Trash", Color32::from_rgb(70, 110, 160))
+                        }
+                        _ => ("Move to Trash", Color32::from_rgb(130, 90, 40)),
                     };
+                    let btn = egui::Button::new(btn_label).fill(btn_color);
                     let enabled = !is_perm || self.confirm_permanent_checked;
                     let resp = ui.add_enabled(enabled, btn);
                     if is_perm && !enabled {
@@ -3237,6 +3421,9 @@ impl FileMapApp {
                 Some(Confirm::Trash(p)) => self.do_trash(p),
                 Some(Confirm::Permanent(p)) => self.do_permanent(p),
                 Some(Confirm::ArchiveTrash(p)) => self.do_archive_trash(p),
+                Some(Confirm::TrashMany(v)) => self.do_trash_many(v),
+                Some(Confirm::PermanentMany(v)) => self.do_permanent_many(v),
+                Some(Confirm::ArchiveTrashMany(v)) => self.do_archive_trash_many(v),
                 None => {}
             }
         } else if close {
@@ -3624,6 +3811,18 @@ fn category_for_ext(ext: &str) -> &'static str {
         "pdf" | "txt" | "md" | "doc" | "docx" | "csv" | "json" => "Doc/Data",
         _ => "Other",
     }
+}
+
+fn list_many(paths: &[PathBuf]) -> String {
+    let mut s: Vec<String> = paths
+        .iter()
+        .take(8)
+        .map(|p| p.display().to_string())
+        .collect();
+    if paths.len() > 8 {
+        s.push(format!("… and {} more", paths.len() - 8));
+    }
+    s.join("\n")
 }
 
 fn pct_of(size: u64, total: u64) -> String {

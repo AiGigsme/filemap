@@ -660,6 +660,17 @@ pub fn insert_into_tree(root: &mut Node, parent_path: &Path, child: Node) -> boo
     true
 }
 
+/// Order paths so children come before their parents (deepest first) —
+/// required when bulk-deleting a selection containing nested paths.
+pub fn sort_for_removal(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.cmp(a))
+    });
+}
+
 /// Rewrite `old` prefix to `new_path` through a subtree (after rename/move).
 pub fn rewrite_paths(node: &mut Node, old: &Path, new_path: &Path) {
     if let Ok(rel) = node.path.strip_prefix(old) {
@@ -1408,6 +1419,24 @@ mod tests {
             assert!(dest.exists(), "trashed copy should exist under ~/.Trash");
             let _ = fs::remove_file(&dest); // don't leave test litter in the real Trash
         }
+    }
+
+    #[test]
+    fn removal_order_children_first() {
+        let mut v = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/a/b/c.txt"),
+            PathBuf::from("/a/b"),
+            PathBuf::from("/x.txt"),
+        ];
+        sort_for_removal(&mut v);
+        assert_eq!(v[0], PathBuf::from("/a/b/c.txt"));
+        assert_eq!(v[1], PathBuf::from("/a/b"));
+        // Root-level ties may order either way, but every parent must
+        // come after all of its descendants.
+        let pos = |p: &str| v.iter().position(|x| x == Path::new(p)).unwrap();
+        assert!(pos("/a/b") < pos("/a"));
+        assert!(pos("/a/b/c.txt") < pos("/a"));
     }
 
     #[test]
