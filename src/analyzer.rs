@@ -7,8 +7,9 @@
 //! size first, then a streaming content hash, so obviously-different
 //! files are never hashed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::model::content_hash;
@@ -313,26 +314,47 @@ fn has_seq(path: &Path, a: &str, b: &str) -> bool {
 }
 
 /// Duplicate groups: (size, hash) -> paths. Only same-size files are hashed.
-fn duplicate_map(files: &[AnalyzerFile], min_hash_size: u64) -> BTreeMap<(u64, u64), Vec<PathBuf>> {
+/// `progress(phase, done, total)` is called periodically (hashing can
+/// read gigabytes on a whole-disk scan, so the UI needs a pulse);
+/// returns `None` if `cancel` is set.
+fn duplicate_map(
+    files: &[&AnalyzerFile],
+    min_hash_size: u64,
+    progress: &dyn Fn(&str, usize, usize),
+    cancel: &AtomicBool,
+) -> Option<BTreeMap<(u64, u64), Vec<PathBuf>>> {
     let mut by_size: BTreeMap<u64, Vec<&AnalyzerFile>> = BTreeMap::new();
     for f in files {
         if f.size >= min_hash_size {
             by_size.entry(f.size).or_default().push(f);
         }
     }
+    let total: usize = by_size
+        .values()
+        .filter(|g| g.len() > 1)
+        .map(|g| g.len())
+        .sum();
+    let mut hashed = 0usize;
     let mut out: BTreeMap<(u64, u64), Vec<PathBuf>> = BTreeMap::new();
     for (_size, group) in by_size {
         if group.len() < 2 {
             continue;
         }
         for f in group {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             if let Some(h) = content_hash(&f.path) {
                 out.entry((f.size, h)).or_default().push(f.path.clone());
+            }
+            hashed += 1;
+            if hashed % 64 == 0 || hashed == total {
+                progress("hashing identical-size copies", hashed, total);
             }
         }
     }
     out.retain(|_, v| v.len() > 1);
-    out
+    Some(out)
 }
 
 fn installer_match(path: &Path, installed_apps: &[String]) -> Option<String> {
@@ -356,14 +378,44 @@ pub fn analyze_files(
     opts: &AnalyzerOpts,
     in_use: &dyn Fn(&Path) -> Vec<String>,
 ) -> Analysis {
+    analyze_files_with_progress(files, opts, in_use, &|_, _, _| {}, &AtomicBool::new(false))
+        .unwrap_or_default()
+}
+
+/// Like [`analyze_files`], but reports `progress(phase, done, total)`
+/// periodically (duplicate hashing, classification, in-use checks)
+/// and returns `None` promptly when `cancel` is set, so a whole-disk
+/// analysis can show live progress and be stopped instead of
+/// appearing hung for minutes with no feedback.
+pub fn analyze_files_with_progress(
+    files: &[AnalyzerFile],
+    opts: &AnalyzerOpts,
+    in_use: &dyn Fn(&Path) -> Vec<String>,
+    progress: &dyn Fn(&str, usize, usize),
+    cancel: &AtomicBool,
+) -> Option<Analysis> {
     let now = opts.now;
-    let dups = duplicate_map(files, 1_000_000);
+    // Protected files (model stores, toolchains, app bundles, system
+    // paths) can never be verdict-Delete via the duplicate rule —
+    // classification checks protection first — so hashing them is
+    // pure waste (these are often the largest files in a scan).
+    // Excluding them also keeps a local copy that merely matches a
+    // protected store file from being flagged redundant.
+    let dup_inputs: Vec<&AnalyzerFile> = files
+        .iter()
+        .filter(|f| protected_reason(&f.path).is_none())
+        .collect();
+    let dups = duplicate_map(&dup_inputs, 1_000_000, progress, cancel)?;
     // Which path is the "keeper" for each duplicate group: most recent
     // mtime wins (user-confirmed 2026-12-14: keep the newest-dated copy,
     // delete the older extra copies), then shortest path.
-    let mtime_of = |p: &Path| -> Option<SystemTime> {
-        files.iter().find(|f| &f.path == p).and_then(|f| f.mtime)
-    };
+    // mtimes are indexed once in a HashMap: the previous linear
+    // `files.iter().find(...)` per sort comparison cost
+    // O(comparisons × files) — measured 31.7s for an 800-copy group
+    // among 120k files in release, and minutes at home-scan scale.
+    let mtime_map: HashMap<PathBuf, Option<SystemTime>> =
+        files.iter().map(|f| (f.path.clone(), f.mtime)).collect();
+    let mtime_of = |p: &Path| -> Option<SystemTime> { mtime_map.get(p).copied().flatten() };
     let mut keeper_of: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for (_k, group) in &dups {
         let mut sorted = group.clone();
@@ -380,7 +432,13 @@ pub fn analyze_files(
     }
 
     let mut candidates: Vec<Candidate> = Vec::new();
-    for f in files {
+    for (idx, f) in files.iter().enumerate() {
+        if idx % 4096 == 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            progress("classifying files", idx, files.len());
+        }
         let age = age_days(now, f.mtime);
         let age_txt = match age {
             Some(d) => format!("not modified for {d} days"),
@@ -541,7 +599,12 @@ pub fn analyze_files(
         .collect();
     to_check.sort_by_key(|&i| std::cmp::Reverse(candidates[i].size));
     to_check.truncate(opts.max_in_use_checks);
-    for i in to_check {
+    let n_checks = to_check.len();
+    for (done, i) in to_check.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        progress("checking open files", done, n_checks);
         let users = in_use(&candidates[i].path);
         if !users.is_empty() {
             candidates[i].verdict = Verdict::Keep;
@@ -572,7 +635,7 @@ pub fn analyze_files(
         out.candidates.push(c);
     }
     let _ = Duration::ZERO;
-    out
+    Some(out)
 }
 
 fn looks_like_backup(path: &Path) -> bool {
@@ -724,6 +787,120 @@ mod tests {
         a.remove_under(&r.join("old"));
         assert!(a.candidates.is_empty());
         assert_eq!(a.archive_bytes, 0);
+    }
+
+    #[test]
+    fn cancelled_analysis_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec![file(&dir.path().join("a.bin"), b"0123456789", 1)];
+        let cancel = AtomicBool::new(true);
+        let out =
+            analyze_files_with_progress(&files, &opts(0), &|_| Vec::new(), &|_, _, _| {}, &cancel);
+        assert!(out.is_none(), "pre-set cancel must abort the analysis");
+    }
+
+    #[test]
+    fn progress_reports_and_protected_files_are_not_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let big = vec![b'x'; 1_000_001];
+        // Two identical normal copies (newest = keeper) ...
+        let files = vec![
+            file(&r.join("a/copy1.bin"), &big, 2),
+            file(&r.join("b/copy2.bin"), &big, 1),
+            // ... plus an identical protected model-store copy, which
+            // must be excluded from hashing work entirely.
+            file(&r.join("models/diffusion_models/copy3.bin"), &big, 0),
+        ];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let a = analyze_files_with_progress(
+            &files,
+            &opts(0),
+            &|_| Vec::new(),
+            &|phase, done, total| {
+                seen.borrow_mut().push((phase.to_string(), done, total));
+            },
+            &cancel,
+        )
+        .expect("analysis should complete");
+        let seen = seen.into_inner();
+        let hashing = seen
+            .iter()
+            .filter(|(ph, _, _)| ph.contains("hashing"))
+            .collect::<Vec<_>>();
+        assert!(
+            !hashing.is_empty(),
+            "no hashing progress reported: {seen:?}"
+        );
+        assert_eq!(
+            hashing[0].2, 2,
+            "only the 2 unprotected copies should be hashed (protected copy excluded): {seen:?}"
+        );
+        let keeper = find(&a, "copy2.bin").unwrap();
+        assert_ne!(keeper.verdict, Verdict::Delete, "newest copy is the keeper");
+        let dup = find(&a, "copy1.bin").unwrap();
+        assert_eq!(dup.verdict, Verdict::Delete);
+        assert_eq!(
+            dup.duplicate_of.as_deref(),
+            Some(r.join("b/copy2.bin").as_path())
+        );
+        let protected = find(&a, "copy3.bin").unwrap();
+        assert_eq!(protected.verdict, Verdict::Keep);
+    }
+
+    #[test]
+    fn keeper_selection_with_many_files_picks_newest() {
+        // Regression shape for the quadratic keeper sort: many filler
+        // files first, then a scrambled-mtime duplicate group.
+        // Pre-fix this took 31.7s in release at 800 copies / 120k
+        // fillers (linear mtime scan per comparison); with the HashMap
+        // index it is bounded by hashing the copies alone.
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let mut files: Vec<AnalyzerFile> = (0..60_000)
+            .map(|i| AnalyzerFile {
+                path: r.join(format!("filler/f{i}.bin")),
+                size: 5,
+                allocated: 5,
+                mtime: Some(SystemTime::now()),
+            })
+            .collect();
+        let now = SystemTime::now();
+        for i in 0..120u64 {
+            let p = r.join(format!("dup/copy{i}.bin"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(1_000_001).unwrap();
+            drop(f);
+            let rank = i.wrapping_mul(2654435761) % 120;
+            files.push(AnalyzerFile {
+                path: p,
+                size: 1_000_001,
+                allocated: 1_000_001,
+                mtime: Some(now - Duration::from_secs(rank * 3600)),
+            });
+        }
+        let t = std::time::Instant::now();
+        let a = analyze_files(&files, &opts(0), &|_| Vec::new());
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "keeper selection regressed to quadratic behavior: {:?}",
+            t.elapsed()
+        );
+        let deletes: Vec<&Candidate> = a
+            .candidates
+            .iter()
+            .filter(|c| c.verdict == Verdict::Delete)
+            .collect();
+        assert_eq!(deletes.len(), 119, "all but the keeper copy are redundant");
+        let keeper = deletes[0].duplicate_of.clone().expect("keeper recorded");
+        assert!(
+            deletes
+                .iter()
+                .all(|c| c.duplicate_of.as_ref() == Some(&keeper)),
+            "every redundant copy must point at the same keeper"
+        );
     }
 
     #[test]

@@ -22,15 +22,16 @@ use egui::{
 use serde::{Deserialize, Serialize};
 
 use filemap::analyzer::{
-    analyze_files, Analysis, AnalyzerFile, AnalyzerOpts, Candidate, CleanupKind, Verdict,
+    analyze_files, analyze_files_with_progress, Analysis, AnalyzerFile, AnalyzerOpts, Candidate,
+    CleanupKind, Verdict,
 };
 use filemap::model::{
     archive_to_zip, category_label, collect_stats, create_file, create_folder, delete_permanent,
-    disk_space, duplicate_path, fmt_time, human_size, largest_files, mode_to_perm9, open_by,
-    open_path, perm9_to_mode, perm_string, perm_string_full, read_text_file, remove_from_tree,
-    rename_path, reveal_path, rewrite_paths, save_text_file, scan, scan_subtree, set_hidden_flag,
-    set_permissions_mode, sort_for_removal, trash_path_default, Kind, Node, ScanResult,
-    ScanSettings,
+    disk_space, duplicate_path, fmt_time, human_size, largest_files, lsof_open_files,
+    mode_to_perm9, open_by, open_path, perm9_to_mode, perm_string, perm_string_full,
+    read_text_file, remove_from_tree, rename_path, reveal_path, rewrite_paths, save_text_file,
+    scan, scan_subtree, set_hidden_flag, set_permissions_mode, sort_for_removal,
+    trash_path_default, Kind, Node, ScanResult, ScanSettings,
 };
 use filemap::ollama::{
     age_days as ollama_age_days, cleanup_candidates, default_base, ollama_store_bytes,
@@ -261,6 +262,14 @@ struct FlatRow {
 
 // ----------------------------------------------------------------- app
 
+/// Messages from the CleanUp analyzer thread: periodic progress
+/// (phase, done, total) so a whole-disk run shows what it is doing,
+/// then the final analysis. No `Done` (thread exits) = cancelled.
+enum AnalyzerMsg {
+    Progress(String, usize, usize),
+    Done(Analysis),
+}
+
 struct FileMapApp {
     settings: UiSettings,
     path_input: String,
@@ -298,7 +307,11 @@ struct FileMapApp {
     analyzer: Option<Analysis>,
     analyzer_gen: usize,
     analyzer_running: bool,
-    analyzer_rx: Option<Receiver<Analysis>>,
+    analyzer_rx: Option<Receiver<AnalyzerMsg>>,
+    /// Latest (phase, done, total) from the analyzer thread, shown in
+    /// the Working banner / CleanUp header while it runs.
+    analyzer_progress: Option<(String, usize, usize)>,
+    analyzer_cancel: Arc<AtomicBool>,
     analyzer_min_mb: f64,
     archive_dir: String,
     ollama_host: String,
@@ -416,6 +429,8 @@ impl FileMapApp {
             analyzer_gen: 0,
             analyzer_running: false,
             analyzer_rx: None,
+            analyzer_progress: None,
+            analyzer_cancel: Arc::new(AtomicBool::new(false)),
             analyzer_min_mb: 50.0,
             archive_dir: home_path().join("FileMapArchive").display().to_string(),
             ollama_host: default_base(),
@@ -945,39 +960,85 @@ impl FileMapApp {
             .collect();
         let mut opts = AnalyzerOpts::default();
         opts.min_size = (self.analyzer_min_mb.max(0.0) * 1024.0 * 1024.0) as u64;
-        let (tx, rx) = channel::<Analysis>();
+        let (tx, rx) = channel::<AnalyzerMsg>();
         self.analyzer_rx = Some(rx);
         self.analyzer_running = true;
+        self.analyzer_progress = Some(("starting…".into(), 0, infos.len()));
+        self.analyzer_cancel.store(false, Ordering::Relaxed);
+        let cancel = self.analyzer_cancel.clone();
         self.analyzer_gen = self.generation;
-        self.set_status("CleanUp running — checking caches, duplicates, installers, age, and what's currently open (lsof)…");
+        self.set_status("CleanUp running — hashing identical-size copies, classifying files, checking what's open…");
         std::thread::spawn(move || {
-            let a = analyze_files(&infos, &opts, &|p| open_by(p));
-            let _ = tx.send(a);
+            // One lsof snapshot for all in-use checks (was up to 200
+            // separate lsof process spawns, one per candidate).
+            let open_map = lsof_open_files();
+            let in_use = |p: &Path| open_map.get(p).cloned().unwrap_or_default();
+            let progress_tx = tx.clone();
+            let progress = move |phase: &str, done: usize, total: usize| {
+                let _ = progress_tx.send(AnalyzerMsg::Progress(phase.to_string(), done, total));
+            };
+            if let Some(a) = analyze_files_with_progress(&infos, &opts, &in_use, &progress, &cancel)
+            {
+                let _ = tx.send(AnalyzerMsg::Done(a));
+            }
+            // Cancelled: send nothing — dropping tx tells poll_analyzer.
         });
+    }
+    fn cancel_analyzer(&mut self) {
+        if self.analyzer_running {
+            self.analyzer_cancel.store(true, Ordering::Relaxed);
+            self.set_status("Cancelling CleanUp…");
+        }
     }
     fn poll_analyzer(&mut self, ctx: &egui::Context) {
         if self.analyzer_running {
             ctx.request_repaint();
         }
-        let Some(rx) = &self.analyzer_rx else { return };
-        match rx.try_recv() {
-            Ok(a) => {
-                self.analyzer = Some(a);
-                self.analyzer_running = false;
-                self.analyzer_rx = None;
-                // A fresh result invalidates any previous multi-select.
-                self.cleanup_selected.clear();
-                self.cleanup_multi_select = false;
-                if let Some(a) = &self.analyzer {
-                    self.set_status(format!(
-                        "CleanUp done: {} reclaimable by deleting, {} by archiving ({} protected/kept).",
-                        human_size(a.delete_bytes),
-                        human_size(a.archive_bytes),
-                        a.kept_count
-                    ));
+        // Take the receiver out so the loop can mutate self freely;
+        // it is put back unless the run finished/stopped.
+        let Some(rx) = self.analyzer_rx.take() else {
+            return;
+        };
+        let mut keep_rx = true;
+        loop {
+            match rx.try_recv() {
+                Ok(AnalyzerMsg::Progress(phase, done, total)) => {
+                    self.analyzer_progress = Some((phase, done, total));
+                }
+                Ok(AnalyzerMsg::Done(a)) => {
+                    keep_rx = false;
+                    self.analyzer = Some(a);
+                    self.analyzer_running = false;
+                    self.analyzer_progress = None;
+                    // A fresh result invalidates any previous multi-select.
+                    self.cleanup_selected.clear();
+                    self.cleanup_multi_select = false;
+                    if let Some(a) = &self.analyzer {
+                        self.set_status(format!(
+                            "CleanUp done: {} reclaimable by deleting, {} by archiving ({} protected/kept).",
+                            human_size(a.delete_bytes),
+                            human_size(a.archive_bytes),
+                            a.kept_count
+                        ));
+                    }
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Thread ended without Done: cancelled (or failed).
+                    // Previously this spun forever in "running" state.
+                    keep_rx = false;
+                    self.analyzer_running = false;
+                    self.analyzer_progress = None;
+                    self.set_status(
+                        "CleanUp stopped (cancelled) — no results were changed. Run it again anytime.",
+                    );
+                    break;
                 }
             }
-            Err(_) => {}
+        }
+        if keep_rx {
+            self.analyzer_rx = Some(rx);
         }
     }
     fn do_archive_trash(&mut self, path: PathBuf) {
@@ -2050,7 +2111,7 @@ impl FileMapApp {
     /// Persistent "Working — <action>" banner with progress bar, shown
     /// during scans, CleanUp analysis, Ollama calls, and file ops so
     /// long work never looks like a hung app.
-    fn show_working_banner(&self, ui: &mut egui::Ui) {
+    fn show_working_banner(&mut self, ui: &mut egui::Ui) {
         let pulse = {
             let t = ui.ctx().input(|i| i.time);
             (0.5 + 0.5 * (t * 1.5).sin()) as f32
@@ -2076,11 +2137,20 @@ impl FileMapApp {
                 pulse,
             )
         } else if self.analyzer_running {
-            (
-                "Working — CleanUp is analyzing caches, duplicates, installers, age and open files…"
-                    .into(),
-                pulse,
-            )
+            // Live phase + counts from the analyzer thread, so a
+            // whole-home run visibly moves (hashing → classifying →
+            // checking open files) instead of one static message.
+            let text = match &self.analyzer_progress {
+                Some((phase, done, total)) if *total > 0 => {
+                    format!("Working — CleanUp: {phase} ({done} of {total})…")
+                }
+                Some((phase, _, _)) => format!("Working — CleanUp: {phase}…"),
+                None => {
+                    "Working — CleanUp is analyzing caches, duplicates, installers, age and open files…"
+                        .into()
+                }
+            };
+            (text, pulse)
         } else if self.ollama_busy {
             (format!("Working — {}", self.status), pulse)
         } else {
@@ -2095,6 +2165,9 @@ impl FileMapApp {
                 .animate(true)
                 .desired_width(f32::INFINITY),
         );
+        if self.analyzer_running && ui.button("Cancel CleanUp").clicked() {
+            self.cancel_analyzer();
+        }
         ui.separator();
     }
 
@@ -2982,7 +3055,7 @@ impl FileMapApp {
     }
 
     fn show_analyzer(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("CleanUp").strong());
             ui.label("min size (MiB):");
             ui.add(
@@ -2992,8 +3065,21 @@ impl FileMapApp {
             );
             if self.analyzer_running {
                 ui.spinner();
-                ui.label("analyzing…");
-            } else if ui.button(RichText::new("🧹 Run CleanUp").strong()).clicked() {
+                match &self.analyzer_progress {
+                    Some((phase, done, total)) if *total > 0 => {
+                        ui.label(format!("analyzing — {phase} ({done} of {total})…"));
+                    }
+                    _ => {
+                        ui.label("analyzing…");
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.cancel_analyzer();
+                }
+            } else if ui
+                .button(RichText::new("🧹 Run CleanUp").strong())
+                .clicked()
+            {
                 self.run_analyzer();
             }
             ui.label("archive folder:");
@@ -3003,9 +3089,44 @@ impl FileMapApp {
             "Rules: system paths, files inside .app bundles, toolchain/Python-package dirs, and files open right now (checked with lsof) are protected. Caches, identical duplicates, installers for apps already installed, and stale logs are safe to trash. Large untouched files are archive candidates (zip + trash original). Everything shows its reasons — when in doubt, Inspect first.",
         );
         let Some(analysis) = self.analyzer.clone() else {
-            ui.label("Not run yet — press “Run CleanUp” (it works on the current scan).");
+            if self.analyzer_running {
+                // Running but no result yet: say so honestly. (This
+                // used to print "Not run yet" during the run, which
+                // looked exactly like a hung app.)
+                match &self.analyzer_progress {
+                    Some((phase, done, total)) if *total > 0 => {
+                        ui.label(
+                            RichText::new(format!(
+                                "CleanUp is running — {phase} ({done} of {total})…"
+                            ))
+                            .strong(),
+                        );
+                    }
+                    Some((phase, _, _)) => {
+                        ui.label(RichText::new(format!("CleanUp is running — {phase}…")).strong());
+                    }
+                    None => {
+                        ui.label(RichText::new("CleanUp is running…").strong());
+                    }
+                }
+                let root = self
+                    .scan_root()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "?".into());
+                ui.label(format!(
+                    "Working on the current scan of {root}: confirming identical copies (reads same-size files), classifying caches/installers/age, then checking which candidates are open right now. On a whole-home scan this can take a few minutes — the counts above keep moving, and Cancel (header / Working banner) stops it anytime. Results appear here when it finishes."
+                ));
+            } else {
+                ui.label("Not run yet — press “Run CleanUp” (it works on the current scan).");
+            }
             return;
         };
+        if self.analyzer_running {
+            ui.label(
+                RichText::new("CleanUp is re-running — showing the previous results until the new ones are ready…")
+                    .strong(),
+            );
+        }
         if self.analyzer_gen != self.generation {
             ui.label(
                 RichText::new("⚠ The scan changed since this analysis — re-run for current results.")

@@ -1,7 +1,7 @@
 //! Filesystem scan model + file operations. GUI-free so everything here is
 //! unit-testable against temp dirs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1117,14 +1117,62 @@ pub fn content_hash(path: &Path) -> Option<u64> {
     Some(hash)
 }
 
-/// Process names with `path` open, via `lsof` (empty = not in use / unreadable).
-/// Used by the analyzer so "safe to delete" never means "currently open".
-pub fn open_by(path: &Path) -> Vec<String> {
-    let lsof = if Path::new("/usr/sbin/lsof").exists() {
+fn lsof_path() -> &'static str {
+    if Path::new("/usr/sbin/lsof").exists() {
         "/usr/sbin/lsof"
     } else {
         "lsof"
+    }
+}
+
+/// Parse `lsof -F cn` field output into path -> process names.
+/// Lines: `p<pid>` starts a process, `c<command>` names it, `n<name>`
+/// is one open file (the rest of the line, so paths with spaces are
+/// preserved). Pure function so the parsing is unit-testable.
+pub fn parse_lsof_field_output(text: &str) -> HashMap<PathBuf, Vec<String>> {
+    let mut out: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (tag, rest) = line.split_at(1);
+        match tag {
+            "p" => current = None,
+            "c" => current = Some(rest.to_string()),
+            "n" => {
+                if let Some(cmd) = &current {
+                    let names = out.entry(PathBuf::from(rest)).or_default();
+                    if !names.iter().any(|n| n == cmd) {
+                        names.push(cmd.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Snapshot of every currently-open file -> process names, from ONE
+/// `lsof` run. The analyzer checks up to 200 candidates; spawning
+/// `lsof -- <file>` per candidate (see [`open_by`], still used for
+/// single-file lookups) cost a process spawn + full kernel scan each.
+pub fn lsof_open_files() -> HashMap<PathBuf, Vec<String>> {
+    let out = std::process::Command::new(lsof_path())
+        .args(["-n", "-P", "-F", "cn"])
+        .output();
+    let Ok(out) = out else {
+        return HashMap::new();
     };
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_lsof_field_output(&text)
+}
+
+/// Process names with `path` open, via `lsof` (empty = not in use / unreadable).
+/// Used by the analyzer so "safe to delete" never means "currently open".
+pub fn open_by(path: &Path) -> Vec<String> {
+    let lsof = lsof_path();
     let out = std::process::Command::new(lsof)
         .arg("--")
         .arg(path)
@@ -1349,6 +1397,23 @@ mod tests {
             assert!(zip.exists() && fs::metadata(&zip).unwrap().len() > 0);
             assert!(a.exists(), "original must remain until caller trashes it");
         }
+    }
+
+    #[test]
+    fn lsof_field_output_parses_paths_with_spaces() {
+        // `lsof -n -P -F cn` shape: p<pid> / c<command> / n<path> lines.
+        let text = "p123\ncCode\nn/Users/x/a file.txt\nn/Users/x/b.bin\np124\ncFinder\nn/Users/x/a file.txt\n";
+        let map = parse_lsof_field_output(text);
+        assert_eq!(
+            map.get(Path::new("/Users/x/a file.txt")).unwrap(),
+            &vec!["Code".to_string(), "Finder".to_string()]
+        );
+        assert_eq!(
+            map.get(Path::new("/Users/x/b.bin")).unwrap(),
+            &vec!["Code".to_string()]
+        );
+        assert!(parse_lsof_field_output("").is_empty());
+        assert!(parse_lsof_field_output("\n\n").is_empty());
     }
 
     #[test]
