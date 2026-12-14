@@ -302,6 +302,9 @@ struct FileMapApp {
     /// Bulk-selection checkboxes in Files view (independent of the
     /// single inspector selection).
     checked: HashSet<PathBuf>,
+    /// Analyzer verdict for the current inspector selection (computed
+    /// on selection change; a full-scan Analyzer result wins if present).
+    inspector_verdict: Option<Candidate>,
 }
 
 fn home_path() -> PathBuf {
@@ -395,6 +398,7 @@ impl FileMapApp {
             update_status: String::new(),
             update_candidate: None,
             checked: HashSet::new(),
+            inspector_verdict: None,
         };
         if auto_scan {
             app.start_scan();
@@ -567,6 +571,38 @@ impl FileMapApp {
                 self.perm_draft = perm;
                 self.rename_draft = name;
             }
+            // Safety verdict for the newly selected file, shown in the
+            // inspector so "is this safe to delete?" is answered where
+            // the delete buttons are. Full-scan Analyzer results win;
+            // otherwise classify just this file (min_size 0, incl. the
+            // lsof in-use check when it would otherwise be deletable).
+            let from_analysis = self.selected.as_ref().and_then(|p| {
+                self.analyzer
+                    .as_ref()
+                    .and_then(|a| a.candidates.iter().find(|c| &c.path == p).cloned())
+            });
+            self.inspector_verdict = match from_analysis {
+                Some(c) => Some(c),
+                None => self.selected_node().and_then(|n| {
+                    if n.kind != Kind::File {
+                        return None;
+                    }
+                    let infos = vec![AnalyzerFile {
+                        path: n.path.clone(),
+                        size: n.size,
+                        allocated: n.allocated,
+                        mtime: n.mtime,
+                    }];
+                    let opts = AnalyzerOpts {
+                        min_size: 0,
+                        ..Default::default()
+                    };
+                    analyze_files(&infos, &opts, &|path| open_by(path))
+                        .candidates
+                        .into_iter()
+                        .next()
+                }),
+            };
         }
     }
 
@@ -3006,6 +3042,34 @@ impl FileMapApp {
                 ui.label(format!(".{}", fake_ext(&snap.path)));
             }
         });
+        // Safety verdict, right where the delete actions are below.
+        match (&self.inspector_verdict, snap.kind) {
+            (Some(c), _) => {
+                let color = match c.verdict {
+                    Verdict::Delete => Color32::from_rgb(110, 210, 140),
+                    Verdict::Archive => Color32::from_rgb(120, 180, 240),
+                    Verdict::Caution => Color32::from_rgb(230, 180, 110),
+                    Verdict::Keep => Color32::from_rgb(170, 180, 200),
+                };
+                ui.label(
+                    RichText::new(format!("🧹 Analyzer: {}", c.verdict.label()))
+                        .strong()
+                        .color(color),
+                );
+                ui.small(c.reasons.join(" · "));
+                // The action buttons further down always exist for any
+                // file — this badge is the app's actual safety opinion.
+                if c.verdict == Verdict::Caution || c.verdict == Verdict::Keep {
+                    ui.small("The delete buttons below are always available for files you personally recognize — the Analyzer is not recommending them here.");
+                }
+            }
+            (None, Kind::File) => {
+                ui.small("🧹 Analyzer: no safe-to-delete verdict for this file — treat as keep unless you personally recognize it and no app references it.");
+            }
+            (None, _) => {
+                ui.small("🧹 Analyzer verdicts apply to individual files — run the Analyzer tab to judge this folder's contents.");
+            }
+        }
         ui.horizontal(|ui| {
             ui.label("Path:");
             if ui.button("⧉ copy").clicked() {
