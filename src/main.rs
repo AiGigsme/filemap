@@ -1969,7 +1969,7 @@ impl FileMapApp {
                     ui.separator();
                     ui.label("Getting started:  1) Scan  →  2) Click any block to inspect it  →  3) Check 🧹 CleanUp before deleting anything");
                     if ui
-                        .add(egui::Button::new(RichText::new("🧹 Clean Up Disk").strong()).fill(Color32::from_rgb(35, 110, 70)))
+                        .add(egui::Button::new(RichText::new("🧹 Utility To Clean Up Disk With Safe File Removal").strong()).fill(Color32::from_rgb(35, 110, 70)))
                         .on_hover_text("Scan your home folder, then automatically open CleanUp (the analyzer) with results ready — safe-to-delete, archive candidates, and protected files, each with reasons")
                         .clicked()
                     {
