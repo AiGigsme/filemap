@@ -334,6 +334,10 @@ struct FileMapApp {
     fileop_status: Option<String>,
     fileop_total: usize,
     fileop_done: usize,
+    /// Category filter (e.g. "Archive") from the Types color legend;
+    /// combines with the extension filter, cleared when one is set via
+    /// the other control.
+    cat_filter: Option<&'static str>,
 }
 
 fn home_path() -> PathBuf {
@@ -434,6 +438,7 @@ impl FileMapApp {
             fileop_status: None,
             fileop_total: 0,
             fileop_done: 0,
+            cat_filter: None,
         };
         if auto_scan {
             app.start_scan();
@@ -593,6 +598,11 @@ impl FileMapApp {
         if n.kind == Kind::File {
             if let Some(ext) = &self.ext_filter {
                 if &n.extension() != ext {
+                    return false;
+                }
+            }
+            if let Some(cat) = &self.cat_filter {
+                if category_label(n) != *cat {
                     return false;
                 }
             }
@@ -1804,6 +1814,14 @@ impl FileMapApp {
                         self.generation += 1;
                     }
                 }
+                if let Some(cat) = &self.cat_filter {
+                    ui.separator();
+                    let label = format!("category: {cat} ✕");
+                    if ui.small_button(label).clicked() {
+                        self.cat_filter = None;
+                        self.generation += 1;
+                    }
+                }
                 if self.settings.min_bytes() > 0 {
                     ui.label(format!(
                         "min size {}",
@@ -2131,6 +2149,7 @@ impl FileMapApp {
         let min_bytes = self.settings.min_bytes();
         let show_hidden = self.settings.show_hidden;
         let ext_filter = self.ext_filter.clone();
+        let cat_filter = self.cat_filter;
         let selected = self.selected.clone();
         let total = self.root_total();
         let root_path = self.scan_root().unwrap_or_default();
@@ -2171,6 +2190,7 @@ impl FileMapApp {
                     min_bytes,
                     show_hidden,
                     ext_filter.as_deref(),
+                    cat_filter,
                     selected.as_deref(),
                     &mut cells,
                 );
@@ -2618,13 +2638,14 @@ impl FileMapApp {
     fn flat_rows(&mut self) -> &Vec<FlatRow> {
         let scan_root = self.scan_root().unwrap_or_default();
         let key = format!(
-            "{}|{}|{}|{:?}|{}|{}|{:?}",
+            "{}|{}|{}|{:?}|{}|{}|{:?}|{:?}",
             self.focus.display(),
             self.generation,
             self.search.to_lowercase(),
             self.sort,
             self.sort_asc,
             self.ext_filter.clone().unwrap_or_default(),
+            self.cat_filter,
             (
                 self.settings.show_hidden,
                 self.settings.use_allocated,
@@ -2722,10 +2743,10 @@ impl FileMapApp {
     // ----------------------------------------------------------- largest
 
     fn show_largest(&mut self, ui: &mut egui::Ui) {
-        ui.label("Largest files in the current folder (double-click opens) — click a row to inspect it.");
+        ui.label("Largest files in the current folder (double-click opens) — click a row to inspect it · click a colored bar to filter Files by that format");
         let use_alloc = self.settings.use_allocated;
         let q = self.search.trim().to_lowercase();
-        let items: Vec<(PathBuf, String, u64, u64, &'static str)> = match &self.result {
+        let items: Vec<(PathBuf, String, u64, u64, &'static str, String)> = match &self.result {
             Some(r) => {
                 let Some(focus) = r.root.find(&self.focus).or(Some(&r.root)) else {
                     return;
@@ -2740,6 +2761,7 @@ impl FileMapApp {
                             n.map_size(use_alloc),
                             n.size,
                             category_label(n),
+                            n.extension(),
                         )
                     })
                     .take(200)
@@ -2750,10 +2772,11 @@ impl FileMapApp {
         let max = items.first().map(|x| x.2).unwrap_or(1).max(1);
         let selected = self.selected.clone();
         let mut action: Option<(String, PathBuf)> = None;
+        let mut filter_ext: Option<String> = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (path, name, sized, apparent, cat) in &items {
+                for (path, name, sized, apparent, cat, ext) in &items {
                     ui.horizontal(|ui| {
                         let is_sel = selected.as_deref() == Some(path.as_path());
                         let resp = ui
@@ -2769,10 +2792,22 @@ impl FileMapApp {
                         }
                         let avail_w = (ui.available_width() - 110.0).max(40.0);
                         let frac = *sized as f32 / max as f32;
-                        let (rect, _) = ui.allocate_exact_size(
+                        let (rect, bar_resp) = ui.allocate_exact_size(
                             Vec2::new((avail_w * frac).max(2.0), 12.0),
-                            Sense::hover(),
+                            Sense::click(),
                         );
+                        let bar_clicked = bar_resp.clicked();
+                        bar_resp
+                            .clone()
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(if ext.is_empty() {
+                                "Filter Files view to files with no extension (bulk-delete them there)"
+                            } else {
+                                "Filter Files view to this format (bulk-delete them there)"
+                            });
+                        if bar_clicked {
+                            filter_ext = Some(ext.clone());
+                        }
                         ui.painter_at(rect)
                             .rect_filled(rect, CornerRadius::ZERO, category_color(cat));
                         ui.label(format!("{} · {}", self.pct(*sized), cat))
@@ -2780,6 +2815,13 @@ impl FileMapApp {
                     });
                 }
             });
+        if let Some(ext) = filter_ext {
+            self.ext_filter = Some(ext);
+            self.cat_filter = None;
+            self.view = View::Files;
+            self.generation += 1;
+            return;
+        }
         match action {
             Some((what, p)) if what == "open" => self.do_open(&p),
             Some((_, p)) => self.select(p),
@@ -2790,7 +2832,41 @@ impl FileMapApp {
     // -------------------------------------------------------------- types
 
     fn show_types(&mut self, ui: &mut egui::Ui) {
-        ui.label("Click an extension to filter the treemap/files by it; click again to clear.");
+        ui.label("Click an extension or its colored bar to filter Files/Treemap by that format; click a color below to filter by category; click again to clear.");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Color code:");
+            for cat in [
+                "Image",
+                "Video",
+                "Audio",
+                "Code",
+                "Doc/Data",
+                "Archive",
+                "Database",
+                "App/Binary",
+                "Other",
+            ] {
+                let active = self.cat_filter == Some(cat);
+                let btn = egui::Button::new(
+                    RichText::new(format!("■ {cat}")).color(category_color(cat)),
+                )
+                .selected(active);
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!("Filter Files/Treemap to {cat} files"))
+                    .clicked()
+                {
+                    if active {
+                        self.cat_filter = None;
+                    } else {
+                        self.cat_filter = Some(cat);
+                        self.ext_filter = None;
+                    }
+                    self.generation += 1;
+                }
+            }
+        });
         let use_alloc = self.settings.use_allocated;
         let rows: Vec<(String, usize, u64)> = match &self.result {
             Some(r) => {
@@ -2833,10 +2909,18 @@ impl FileMapApp {
                         }
                         let avail_w = (ui.available_width() - 30.0).max(40.0);
                         let frac = *size as f32 / max as f32;
-                        let (rect, _) = ui.allocate_exact_size(
+                        let (rect, bar_resp) = ui.allocate_exact_size(
                             Vec2::new((avail_w * frac).max(2.0), 12.0),
-                            Sense::hover(),
+                            Sense::click(),
                         );
+                        let bar_clicked = bar_resp.clicked();
+                        bar_resp
+                            .clone()
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Filter Files/Treemap to this format");
+                        if bar_clicked {
+                            toggle = Some(ext.clone());
+                        }
                         ui.painter_at(rect).rect_filled(
                             rect,
                             CornerRadius::ZERO,
@@ -2851,6 +2935,7 @@ impl FileMapApp {
                 self.ext_filter = None;
             } else {
                 self.ext_filter = Some(key);
+                self.cat_filter = None;
             }
             self.generation += 1;
         }
@@ -4022,6 +4107,7 @@ fn draw_node(
     min_bytes: u64,
     show_hidden: bool,
     ext_filter: Option<&str>,
+    cat_filter: Option<&'static str>,
     selected: Option<&Path>,
     cells: &mut Vec<Cell>,
 ) {
@@ -4037,6 +4123,11 @@ fn draw_node(
         if n.kind == Kind::File {
             if let Some(ext) = ext_filter {
                 if n.extension() != ext {
+                    return false;
+                }
+            }
+            if let Some(cat) = cat_filter {
+                if category_label(n) != cat {
                     return false;
                 }
             }
@@ -4145,6 +4236,7 @@ fn draw_node(
                 min_bytes,
                 show_hidden,
                 ext_filter,
+                cat_filter,
                 selected,
                 cells,
             );

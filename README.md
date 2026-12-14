@@ -53,8 +53,12 @@ Prebuilt assets are attached to each [GitHub Release](https://github.com/AiGigsm
   with text filter and ☑ multi-select bulk actions (Trash / Archive+Trash /
   Delete permanently, all confirmed, children-before-parents). Renders the
   first 3000 matches; refine to see more.
-- **⬆ Largest** — biggest files in the current folder with proportional bars.
-- **🧩 Types** — size by extension; click to filter map/lists by a type.
+- **⬆ Largest** — biggest files in the current folder with proportional
+  bars; click a colored bar to jump to Files filtered by that format
+  (where bulk-select delete lives).
+- **🧩 Types** — size by extension; click an extension row/bar to filter
+  map/lists by that format, or a color-code chip to filter by category
+  (Image/Video/Audio/Code/Doc/Archive/…); click again to clear.
 - **🧹 CleanUp** (Analyzer) — cleanup advice with evidence: **Safe to delete**
   (caches, identical duplicates by size+content-hash, installers for apps
   already in `/Applications`, stale logs), **Safe to archive** (large
