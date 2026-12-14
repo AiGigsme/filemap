@@ -352,6 +352,11 @@ struct FileMapApp {
     /// the other control.
     cat_filter: Option<&'static str>,
     cleanup_kind_filter: Option<CleanupKind>,
+    /// Special CleanUp group filters (chips mutually exclusive with the
+    /// kind filter and each other): only 🔵 Safe-to-archive verdict
+    /// items, or only `.zip` files.
+    cleanup_archive_only: bool,
+    cleanup_zip_only: bool,
     /// When true, CleanUp rows are toggle-selectable and "Select All"/"Delete All Selected" appear.
     cleanup_multi_select: bool,
     /// Paths currently selected for batch operations in CleanUp mode.
@@ -460,6 +465,8 @@ impl FileMapApp {
             fileop_done: 0,
             cat_filter: None,
             cleanup_kind_filter: None,
+            cleanup_archive_only: false,
+            cleanup_zip_only: false,
             cleanup_multi_select: false,
             cleanup_selected: Vec::new(),
         };
@@ -1013,6 +1020,11 @@ impl FileMapApp {
                     // A fresh result invalidates any previous multi-select.
                     self.cleanup_selected.clear();
                     self.cleanup_multi_select = false;
+                    // Special group chips disappear when their group is
+                    // empty in a new result — clear them so the list
+                    // can't sit on an empty filtered section.
+                    self.cleanup_archive_only = false;
+                    self.cleanup_zip_only = false;
                     if let Some(a) = &self.analyzer {
                         self.set_status(format!(
                             "CleanUp done: {} reclaimable by deleting, {} by archiving ({} protected/kept).",
@@ -3046,12 +3058,63 @@ impl FileMapApp {
         candidates: &[Candidate],
         filter: Option<CleanupKind>,
     ) -> Vec<PathBuf> {
+        Self::actionable_paths_where(candidates, |c| filter.is_none_or(|kf| c.kind == kf))
+    }
+
+    /// Actionable (not protected-Keep) paths matching a predicate —
+    /// the shared core of every CleanUp group selection.
+    fn actionable_paths_where(
+        candidates: &[Candidate],
+        pred: impl Fn(&Candidate) -> bool,
+    ) -> Vec<PathBuf> {
         candidates
             .iter()
-            .filter(|c| filter.is_none_or(|kf| c.kind == kf))
+            .filter(|c| pred(c))
             .filter(|c| c.verdict != Verdict::Keep)
             .map(|c| c.path.clone())
             .collect()
+    }
+
+    fn is_zip_path(path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    }
+
+    /// Every actionable `.zip` file in the analysis (any verdict
+    /// except protected Keep) — for the ".zip files" group chip +
+    /// Delete All Selected.
+    fn actionable_paths_for_zip(candidates: &[Candidate]) -> Vec<PathBuf> {
+        Self::actionable_paths_where(candidates, |c| Self::is_zip_path(&c.path))
+    }
+
+    /// Every actionable candidate with a given verdict — for the
+    /// "🔵 Archive (zip)" group chip (Verdict::Archive items are the
+    /// ones the per-row Archive action zips away, then trashes).
+    fn actionable_paths_for_verdict(candidates: &[Candidate], verdict: Verdict) -> Vec<PathBuf> {
+        Self::actionable_paths_where(candidates, |c| c.verdict == verdict)
+    }
+
+    /// All currently active CleanUp group filters (kind chip and/or
+    /// the special Archive/.zip chips) applied to one candidate.
+    fn cleanup_passes_filters(&self, c: &Candidate) -> bool {
+        if let Some(kf) = self.cleanup_kind_filter {
+            if c.kind != kf {
+                return false;
+            }
+        }
+        if self.cleanup_archive_only && c.verdict != Verdict::Archive {
+            return false;
+        }
+        if self.cleanup_zip_only && !Self::is_zip_path(&c.path) {
+            return false;
+        }
+        true
+    }
+
+    /// Actionable paths matching every active group filter — what
+    /// "Select All" selects in the multi-select bar.
+    fn actionable_paths_for_current_filters(&self, candidates: &[Candidate]) -> Vec<PathBuf> {
+        Self::actionable_paths_where(candidates, |c| self.cleanup_passes_filters(c))
     }
 
     fn show_analyzer(&mut self, ui: &mut egui::Ui) {
@@ -3181,10 +3244,27 @@ impl FileMapApp {
                 }
             })
             .collect();
-        if !kind_summary.is_empty() {
+        // Special groups alongside the kind chips, same click-to-select
+        // behavior: every 🔵 Safe-to-archive item (the ones the Archive
+        // action zips away), and every `.zip` file (by extension).
+        let archive_group: Vec<&Candidate> = analysis
+            .candidates
+            .iter()
+            .filter(|c| c.verdict == Verdict::Archive)
+            .collect();
+        let archive_bytes: u64 = archive_group.iter().map(|c| c.size).sum();
+        let zip_group: Vec<&Candidate> = analysis
+            .candidates
+            .iter()
+            .filter(|c| Self::is_zip_path(&c.path))
+            .collect();
+        let zip_bytes: u64 = zip_group.iter().map(|c| c.size).sum();
+        if !kind_summary.is_empty() || !archive_group.is_empty() || !zip_group.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Show:").strong());
-                let all_active = self.cleanup_kind_filter.is_none();
+                let all_active = self.cleanup_kind_filter.is_none()
+                    && !self.cleanup_archive_only
+                    && !self.cleanup_zip_only;
                 if ui
                     .add(egui::Button::new("All").selected(all_active))
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -3192,6 +3272,8 @@ impl FileMapApp {
                     .clicked()
                 {
                     self.cleanup_kind_filter = None;
+                    self.cleanup_archive_only = false;
+                    self.cleanup_zip_only = false;
                     self.cleanup_multi_select = true;
                     self.cleanup_selected =
                         Self::actionable_paths_for_kind(&analysis.candidates, None);
@@ -3218,6 +3300,10 @@ impl FileMapApp {
                         ))
                         .clicked()
                     {
+                        // Kind chips are mutually exclusive with the
+                        // special Archive/.zip chips below.
+                        self.cleanup_archive_only = false;
+                        self.cleanup_zip_only = false;
                         if active {
                             self.cleanup_kind_filter = None;
                             let grp = Self::actionable_paths_for_kind(
@@ -3246,11 +3332,95 @@ impl FileMapApp {
                         }
                     }
                 }
+                // 🔵 Archive chip: show only Safe-to-archive items and
+                // select them all — then 🗑 Delete All Selected trashes
+                // them, 📦 Archive+Trash All Selected zips each first.
+                if !archive_group.is_empty() {
+                    let active = self.cleanup_archive_only;
+                    let btn = egui::Button::new(format!(
+                        "🔵 Archive (zip) · {} · {}",
+                        archive_group.len(),
+                        human_size(archive_bytes)
+                    ))
+                    .selected(active);
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Click: show only Safe-to-archive items and SELECT all of them. Click again: deselect this group.")
+                        .clicked()
+                    {
+                        self.cleanup_kind_filter = None;
+                        self.cleanup_zip_only = false;
+                        if active {
+                            self.cleanup_archive_only = false;
+                            let grp = Self::actionable_paths_for_verdict(
+                                &analysis.candidates,
+                                Verdict::Archive,
+                            );
+                            self.cleanup_selected.retain(|p| !grp.contains(p));
+                            self.status = format!(
+                                "Deselected Archive (zip) group ({} items removed from selection).",
+                                grp.len()
+                            );
+                        } else {
+                            self.cleanup_archive_only = true;
+                            self.cleanup_multi_select = true;
+                            self.cleanup_selected = Self::actionable_paths_for_verdict(
+                                &analysis.candidates,
+                                Verdict::Archive,
+                            );
+                            self.status = format!(
+                                "Selected {} Safe-to-archive items ({}) — 📦 Archive+Trash All Selected zips them then trashes the originals (or 🗑 Delete All Selected trashes directly). Click the chip again to deselect.",
+                                self.cleanup_selected.len(),
+                                human_size(archive_bytes)
+                            );
+                        }
+                    }
+                }
+                // 🗜 .zip chip: show only .zip files and select them all
+                // (protected Keep zips are shown but never selected).
+                if !zip_group.is_empty() {
+                    let active = self.cleanup_zip_only;
+                    let btn = egui::Button::new(format!(
+                        "🗜 .zip files · {} · {}",
+                        zip_group.len(),
+                        human_size(zip_bytes)
+                    ))
+                    .selected(active);
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Click: show only .zip files and SELECT all actionable ones. Click again: deselect this group.")
+                        .clicked()
+                    {
+                        self.cleanup_kind_filter = None;
+                        self.cleanup_archive_only = false;
+                        if active {
+                            self.cleanup_zip_only = false;
+                            let grp = Self::actionable_paths_for_zip(&analysis.candidates);
+                            self.cleanup_selected.retain(|p| !grp.contains(p));
+                            self.status = format!(
+                                "Deselected .zip files group ({} items removed from selection).",
+                                grp.len()
+                            );
+                        } else {
+                            self.cleanup_zip_only = true;
+                            self.cleanup_multi_select = true;
+                            self.cleanup_selected =
+                                Self::actionable_paths_for_zip(&analysis.candidates);
+                            self.status = format!(
+                                "Selected {} .zip files ({}) — 🗑 Delete All Selected moves them all to Trash (one confirmation listing every path). Click the chip again to deselect.",
+                                self.cleanup_selected.len(),
+                                human_size(zip_bytes)
+                            );
+                        }
+                    }
+                }
             });
         }
 
         // Multi-select controls for CleanUp batch operations.
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let toggle_label = if self.cleanup_multi_select {
                 "Done"
             } else {
@@ -3271,10 +3441,8 @@ impl FileMapApp {
                 // are actionable (not protected Keep), so a bulk Trash never
                 // sweeps up system/program/in-use files. Users then deselect
                 // the ones they recognise and want to keep.
-                let selectable = Self::actionable_paths_for_kind(
-                    &analysis.candidates,
-                    self.cleanup_kind_filter,
-                );
+                let selectable =
+                    self.actionable_paths_for_current_filters(&analysis.candidates);
                 let all_sel = !selectable.is_empty()
                     && selectable.iter().all(|p| self.cleanup_selected.contains(p));
                 if ui
@@ -3299,12 +3467,10 @@ impl FileMapApp {
                     .map(|c| c.path.clone())
                     .filter(|p| self.cleanup_selected.contains(p))
                     .collect();
+                let n_selected = actionable_selected.len();
                 if !actionable_selected.is_empty()
                     && ui
-                        .button(format!(
-                            "🗑 Delete All Selected ({})",
-                            actionable_selected.len()
-                        ))
+                        .button(format!("🗑 Delete All Selected ({n_selected})"))
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Move every selected item to the Trash (confirms once, lists all paths)")
                         .clicked()
@@ -3313,7 +3479,20 @@ impl FileMapApp {
                     // Selection is kept until the op actually runs so a
                     // Cancel leaves it intact; removed paths are pruned
                     // from the list by after_removed as each is trashed.
-                    self.confirm = Some(Confirm::TrashMany(actionable_selected));
+                    self.confirm = Some(Confirm::TrashMany(actionable_selected.clone()));
+                }
+                // Bulk form of the per-row Archive action: zip each
+                // selected item into the archive folder, then move the
+                // original to Trash. This is what the 🔵 Archive (zip)
+                // chip's selection is for.
+                if !actionable_selected.is_empty()
+                    && ui
+                        .button(format!("📦 Archive+Trash All Selected ({n_selected})"))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Zip every selected item into the archive folder, then move the originals to Trash (confirms once, lists all paths)")
+                        .clicked()
+                {
+                    self.confirm = Some(Confirm::ArchiveTrashMany(actionable_selected));
                 }
             }
         });
@@ -3324,9 +3503,27 @@ impl FileMapApp {
             Archive(PathBuf),
             Open(PathBuf),
         }
-        // Sections: by kind when a chip filter is active, else by verdict.
+        // Sections: by special group when the Archive/.zip chip is
+        // active, by kind when a kind chip is active, else by verdict.
         let mut sections: Vec<(String, Vec<&Candidate>)> = Vec::new();
-        if let Some(kf) = self.cleanup_kind_filter {
+        if self.cleanup_archive_only {
+            let items: Vec<&Candidate> = analysis
+                .candidates
+                .iter()
+                .filter(|c| self.cleanup_passes_filters(c))
+                .collect();
+            sections.push((
+                "🔵 Safe to archive — zip away, original goes to Trash".to_string(),
+                items,
+            ));
+        } else if self.cleanup_zip_only {
+            let items: Vec<&Candidate> = analysis
+                .candidates
+                .iter()
+                .filter(|c| self.cleanup_passes_filters(c))
+                .collect();
+            sections.push(("🗜 .zip files".to_string(), items));
+        } else if let Some(kf) = self.cleanup_kind_filter {
             let items: Vec<&Candidate> = analysis
                 .candidates
                 .iter()
@@ -4843,6 +5040,138 @@ mod tests {
         assert!(
             FileMapApp::actionable_paths_for_kind(&all, Some(CleanupKind::Log)).is_empty()
         );
+    }
+
+    /// The ".zip files" and "🔵 Archive (zip)" group chips select
+    /// exactly their actionable group (protected Keep excluded) —
+    /// this is the "sort on zip files and click delete all" workflow.
+    #[test]
+    fn zip_and_archive_group_selection_picks_actionable_only() {
+        let cand = |path: &str, kind: CleanupKind, verdict: Verdict| Candidate {
+            path: PathBuf::from(path),
+            name: path.into(),
+            size: 10,
+            allocated: 10,
+            age_days: None,
+            verdict,
+            kind,
+            reasons: Vec::new(),
+            duplicate_of: None,
+        };
+        let all = vec![
+            cand("/a/file.zip", CleanupKind::Unknown, Verdict::Delete),
+            cand("/b/FILE.ZIP", CleanupKind::Unknown, Verdict::Caution),
+            cand("/c/protected.zip", CleanupKind::Unknown, Verdict::Keep),
+            cand("/d/pack.zip", CleanupKind::OldLarge, Verdict::Archive),
+            cand("/e/old.rar", CleanupKind::OldLarge, Verdict::Archive),
+            cand("/f/report.pdf", CleanupKind::Cache, Verdict::Delete),
+        ];
+        assert_eq!(
+            FileMapApp::actionable_paths_for_zip(&all),
+            vec![
+                PathBuf::from("/a/file.zip"),
+                PathBuf::from("/b/FILE.ZIP"),
+                PathBuf::from("/d/pack.zip"),
+            ],
+            ".zip chip selects every actionable .zip (case-insensitive), \
+             protected Keep zip skipped"
+        );
+        assert_eq!(
+            FileMapApp::actionable_paths_for_verdict(&all, Verdict::Archive),
+            vec![PathBuf::from("/d/pack.zip"), PathBuf::from("/e/old.rar")],
+            "Archive chip selects only Safe-to-archive verdict items"
+        );
+        assert!(FileMapApp::is_zip_path(Path::new("/x/y.Zip")));
+        assert!(!FileMapApp::is_zip_path(Path::new("/x/y.zip.bak")));
+        assert!(!FileMapApp::is_zip_path(Path::new("/x/noext")));
+    }
+
+    /// The CleanUp view actually renders the ".zip files" and
+    /// "🔵 Archive (zip)" group chips plus both bulk buttons
+    /// (Delete All Selected / Archive+Trash All Selected) when
+    /// matching candidates exist — checked from the drawn shapes'
+    /// text, since egui has no widget-tree assertion API.
+    #[test]
+    fn cleanup_view_renders_zip_and_archive_chips_and_bulk_buttons() {
+        let home = std::env::temp_dir().join("filemap-inspector-layout-home");
+        let _ = std::fs::create_dir_all(&home);
+        std::env::set_var("HOME", &home);
+
+        let cand = |path: &str, kind: CleanupKind, verdict: Verdict| Candidate {
+            path: PathBuf::from(path),
+            name: Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.into()),
+            size: 10,
+            allocated: 10,
+            age_days: None,
+            verdict,
+            kind,
+            reasons: vec!["test".into()],
+            duplicate_of: None,
+        };
+        let candidates = vec![
+            cand("/x/a.zip", CleanupKind::Unknown, Verdict::Delete),
+            cand("/x/b.ZIP", CleanupKind::Unknown, Verdict::Caution),
+            cand("/x/old.rar", CleanupKind::OldLarge, Verdict::Archive),
+            cand("/x/report.pdf", CleanupKind::Cache, Verdict::Delete),
+        ];
+        let mut app = FileMapApp::new(home, false);
+        app.analyzer = Some(Analysis {
+            candidates: candidates.clone(),
+            kept_count: 0,
+            kept_bytes: 0,
+            delete_bytes: 20,
+            archive_bytes: 10,
+        });
+        app.cleanup_multi_select = true;
+        app.cleanup_selected = FileMapApp::actionable_paths_for_zip(&candidates);
+
+        fn collect_shape(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    for placed in ts.galley.rows.iter() {
+                        let line: String = placed.row.glyphs.iter().map(|g| g.chr).collect();
+                        if !line.trim().is_empty() {
+                            out.push(line);
+                        }
+                    }
+                }
+                egui::epaint::Shape::Vec(inner) => {
+                    for s in inner {
+                        collect_shape(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            app.show_analyzer(ui);
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        let joined = texts.join(" ");
+        for needle in [
+            ".zip files",
+            "Archive (zip)",
+            "Delete All Selected",
+            "Archive+Trash All Selected",
+        ] {
+            assert!(
+                joined.contains(needle),
+                "CleanUp view is missing {needle:?}; drawn text was: {joined:.600}"
+            );
+        }
     }
 
     #[test]
