@@ -689,6 +689,8 @@ impl FileMapApp {
         }
         // Prune bulk checks at/under the removed path.
         self.checked.retain(|p| !p.starts_with(path));
+        // Prune the CleanUp multi-select list too.
+        self.cleanup_selected.retain(|p| !p.starts_with(path));
         // Prune the Analyzer list too, so acted-on items disappear
         // immediately instead of looking like nothing happened.
         if let Some(a) = &mut self.analyzer {
@@ -963,6 +965,9 @@ impl FileMapApp {
                 self.analyzer = Some(a);
                 self.analyzer_running = false;
                 self.analyzer_rx = None;
+                // A fresh result invalidates any previous multi-select.
+                self.cleanup_selected.clear();
+                self.cleanup_multi_select = false;
                 if let Some(a) = &self.analyzer {
                     self.set_status(format!(
                         "CleanUp done: {} reclaimable by deleting, {} by archiving ({} protected/kept).",
@@ -3082,33 +3087,49 @@ impl FileMapApp {
                 }
             };
             if self.cleanup_multi_select {
-                let all_sel = self.cleanup_selected.len() == analysis.candidates.len()
-                    && !analysis.candidates.is_empty();
-                if ui.button(if all_sel { "Deselect All" } else { "Select All" })
+                // "Select All" targets the currently-filtered candidates that
+                // are actionable (not protected Keep), so a bulk Trash never
+                // sweeps up system/program/in-use files. Users then deselect
+                // the ones they recognise and want to keep.
+                let selectable: Vec<PathBuf> = analysis
+                    .candidates
+                    .iter()
+                    .filter(|c| {
+                        self.cleanup_kind_filter
+                            .is_none_or(|kf| c.kind == kf)
+                    })
+                    .filter(|c| c.verdict != Verdict::Keep)
+                    .map(|c| c.path.clone())
+                    .collect();
+                let all_sel = !selectable.is_empty()
+                    && selectable.iter().all(|p| self.cleanup_selected.contains(p));
+                if ui
+                    .button(if all_sel { "Deselect All" } else { "Select All" })
                     .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Selects every actionable item in the current filter (protected / kept items are skipped)")
                     .clicked()
                 {
                     if all_sel {
                         self.cleanup_selected.clear();
                     } else {
-                        self.cleanup_selected =
-                            analysis.candidates.iter().map(|c| c.path.clone()).collect();
+                        self.cleanup_selected = selectable;
                     }
                 }
-                if !self.cleanup_selected.is_empty() {
-                    if ui.button(format!(
-                        "Delete All Selected ({})",
-                        self.cleanup_selected.len()
-                    ))
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                    {
-                        for path in &self.cleanup_selected {
-                            self.confirm = Some(Confirm::Trash(path.clone()));
-                        }
-                        self.cleanup_selected.clear();
-                        self.cleanup_multi_select = false;
-                    }
+                if !self.cleanup_selected.is_empty()
+                    && ui
+                        .button(format!(
+                            "🗑 Delete All Selected ({})",
+                            self.cleanup_selected.len()
+                        ))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Move every selected item to the Trash (confirms once, lists all paths)")
+                        .clicked()
+                {
+                    // One bulk confirmation for the whole selection.
+                    // Selection is kept until the op actually runs so a
+                    // Cancel leaves it intact; removed paths are pruned
+                    // from the list by after_removed as each is trashed.
+                    self.confirm = Some(Confirm::TrashMany(self.cleanup_selected.clone()));
                 }
             }
         });
