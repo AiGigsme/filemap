@@ -44,6 +44,49 @@ pub struct AnalyzerFile {
     pub mtime: Option<SystemTime>,
 }
 
+/// Why a candidate is flagged — the CleanUp view's filter chips
+/// (Caches / Duplicates / Installers / Old & unused / …) group by this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupKind {
+    Cache,
+    Duplicate,
+    Installer,
+    BuildOutput,
+    RegenerableEnv,
+    Log,
+    Backup,
+    OldLarge,
+    Unknown,
+}
+
+impl CleanupKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CleanupKind::Cache => "Caches",
+            CleanupKind::Duplicate => "Duplicates",
+            CleanupKind::Installer => "Installers",
+            CleanupKind::BuildOutput => "Build output",
+            CleanupKind::RegenerableEnv => "Regenerable envs",
+            CleanupKind::Log => "Logs",
+            CleanupKind::Backup => "Backups",
+            CleanupKind::OldLarge => "Old & unused",
+            CleanupKind::Unknown => "Unknown",
+        }
+    }
+    pub fn all() -> [CleanupKind; 8] {
+        [
+            CleanupKind::Cache,
+            CleanupKind::Duplicate,
+            CleanupKind::Installer,
+            CleanupKind::OldLarge,
+            CleanupKind::BuildOutput,
+            CleanupKind::RegenerableEnv,
+            CleanupKind::Log,
+            CleanupKind::Backup,
+        ]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub path: PathBuf,
@@ -52,6 +95,7 @@ pub struct Candidate {
     pub allocated: u64,
     pub age_days: Option<i64>,
     pub verdict: Verdict,
+    pub kind: CleanupKind,
     pub reasons: Vec<String>,
     /// For duplicates: the copy kept, if this one is redundant.
     pub duplicate_of: Option<PathBuf>,
@@ -343,6 +387,7 @@ pub fn analyze_files(
         };
         let big_enough = f.size >= opts.min_size;
         let mut verdict: Option<Verdict> = None;
+        let mut kind = CleanupKind::Unknown;
         let mut reasons: Vec<String> = Vec::new();
         let mut duplicate_of: Option<PathBuf> = None;
 
@@ -351,9 +396,15 @@ pub fn analyze_files(
             reasons.push(why);
         } else if let Some(why) = is_cache_path(&f.path) {
             verdict = Some(Verdict::Delete);
+            kind = if why.starts_with("Rust build output") {
+                CleanupKind::BuildOutput
+            } else {
+                CleanupKind::Cache
+            };
             reasons.push(why.into());
         } else if let Some(keeper) = keeper_of.get(&f.path) {
             verdict = Some(Verdict::Delete);
+            kind = CleanupKind::Duplicate;
             duplicate_of = Some(keeper.clone());
             reasons.push(format!(
                 "identical duplicate (same size + content hash) of {}",
@@ -361,6 +412,7 @@ pub fn analyze_files(
             ));
             reasons.push("this copy is redundant — the original is kept".into());
         } else if ["dmg", "pkg", "iso", "msi"].contains(&ext_of(&f.path).as_str()) {
+            kind = CleanupKind::Installer;
             let installed = installer_match(&f.path, &opts.installed_apps);
             if let Some(app) = installed {
                 verdict = Some(Verdict::Delete);
@@ -375,6 +427,7 @@ pub fn analyze_files(
                 reasons.push("installer image, but the app was not found in /Applications — it may still be waiting to be installed".into());
             }
         } else if has_component(&f.path, "node_modules") {
+            kind = CleanupKind::RegenerableEnv;
             if big_enough {
                 verdict = Some(if age.map(|d| d >= 90).unwrap_or(false) {
                     Verdict::Archive
@@ -386,6 +439,7 @@ pub fn analyze_files(
                 ));
             }
         } else if has_component(&f.path, ".venv") || has_component(&f.path, "venv") {
+            kind = CleanupKind::RegenerableEnv;
             if big_enough {
                 verdict = Some(if age.map(|d| d >= 180).unwrap_or(false) {
                     Verdict::Archive
@@ -398,6 +452,7 @@ pub fn analyze_files(
             || has_seq(&f.path, "build", "Release")
             || has_component(&f.path, "dist")
         {
+            kind = CleanupKind::BuildOutput;
             if big_enough {
                 verdict = Some(if age.map(|d| d >= 90).unwrap_or(false) {
                     Verdict::Archive
@@ -407,11 +462,13 @@ pub fn analyze_files(
                 reasons.push(format!("build output folder, {age_txt}"));
             }
         } else if ext_of(&f.path) == "log" {
+            kind = CleanupKind::Log;
             if age.map(|d| d >= 90).unwrap_or(false) && f.size >= 1_000_000 {
                 verdict = Some(Verdict::Delete);
                 reasons.push(format!("old log file, {age_txt}"));
             }
         } else if looks_like_backup(&f.path) && big_enough {
+            kind = CleanupKind::Backup;
             verdict = Some(Verdict::Archive);
             reasons.push(format!(
                 "looks like a backup/copy (name suggests it), {age_txt} — archive or trash after a glance"
@@ -421,18 +478,21 @@ pub fn analyze_files(
                 || has_component(&f.path, "Desktop");
             match age {
                 Some(d) if d >= 365 => {
+                    kind = CleanupKind::OldLarge;
                     verdict = Some(Verdict::Archive);
                     reasons.push(format!(
                         "large and untouched for {d} days — archive it (zip) to reclaim the space without losing it"
                     ));
                 }
                 Some(d) if d >= 180 && in_downloads => {
+                    kind = CleanupKind::OldLarge;
                     verdict = Some(Verdict::Archive);
                     reasons.push(format!(
                         "old download, untouched for {d} days — archive or delete"
                     ));
                 }
                 Some(d) if d >= 180 => {
+                    kind = CleanupKind::OldLarge;
                     verdict = Some(Verdict::Archive);
                     reasons.push(format!(
                         "no specific rule matched; large and untouched for {d} days — inspect, then archive if you don't need it handy"
@@ -464,6 +524,7 @@ pub fn analyze_files(
             allocated: f.allocated,
             age_days: age,
             verdict: v,
+            kind,
             reasons,
             duplicate_of,
         });
@@ -577,6 +638,8 @@ mod tests {
         ];
         let a = analyze_files(&files, &opts(0), &|_| Vec::new());
         assert_eq!(find(&a, "m.pyc").unwrap().verdict, Verdict::Delete);
+        assert_eq!(find(&a, "m.pyc").unwrap().kind, CleanupKind::Cache);
+        assert_eq!(find(&a, "Foo-1.2.dmg").unwrap().kind, CleanupKind::Installer);
         let dmg = find(&a, "Foo-1.2.dmg").unwrap();
         assert_eq!(dmg.verdict, Verdict::Delete, "reasons: {:?}", dmg.reasons);
         // Identical pdfs: the Downloads copy is the redundant one.
@@ -586,7 +649,10 @@ mod tests {
         let orig = find(&a, "report.pdf").unwrap();
         assert_ne!(orig.verdict, Verdict::Delete);
         assert_eq!(find(&a, "movie.mp4").unwrap().verdict, Verdict::Archive);
+        assert_eq!(find(&a, "movie.mp4").unwrap().kind, CleanupKind::OldLarge);
+        assert_eq!(find(&a, "report (1).pdf").unwrap().kind, CleanupKind::Duplicate);
         assert_eq!(find(&a, "big.zip").unwrap().verdict, Verdict::Caution);
+        assert_eq!(find(&a, "big.zip").unwrap().kind, CleanupKind::Unknown);
         assert_eq!(find(&a, "myapp").unwrap().verdict, Verdict::Keep);
     }
 

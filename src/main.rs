@@ -22,7 +22,7 @@ use egui::{
 use serde::{Deserialize, Serialize};
 
 use filemap::analyzer::{
-    analyze_files, Analysis, AnalyzerFile, AnalyzerOpts, Candidate, Verdict,
+    analyze_files, Analysis, AnalyzerFile, AnalyzerOpts, Candidate, CleanupKind, Verdict,
 };
 use filemap::model::{
     archive_to_zip, category_label, collect_stats, create_file, create_folder, delete_permanent,
@@ -338,6 +338,7 @@ struct FileMapApp {
     /// combines with the extension filter, cleared when one is set via
     /// the other control.
     cat_filter: Option<&'static str>,
+    cleanup_kind_filter: Option<CleanupKind>,
 }
 
 fn home_path() -> PathBuf {
@@ -439,6 +440,7 @@ impl FileMapApp {
             fileop_total: 0,
             fileop_done: 0,
             cat_filter: None,
+            cleanup_kind_filter: None,
         };
         if auto_scan {
             app.start_scan();
@@ -3012,37 +3014,99 @@ impl FileMapApp {
                 human_size(analysis.kept_bytes)
             ));
         });
+        // Kind filter chips: browse results by type (caches, duplicates,
+        // installers, old & unused, …) — click again to clear.
+        let kind_summary: Vec<(CleanupKind, usize, u64)> = CleanupKind::all()
+            .iter()
+            .filter_map(|k| {
+                let items: Vec<&Candidate> =
+                    analysis.candidates.iter().filter(|c| c.kind == *k).collect();
+                if items.is_empty() {
+                    None
+                } else {
+                    Some((*k, items.len(), items.iter().map(|c| c.size).sum()))
+                }
+            })
+            .collect();
+        if !kind_summary.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Show:").strong());
+                let all_active = self.cleanup_kind_filter.is_none();
+                if ui
+                    .add(egui::Button::new("All").selected(all_active))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.cleanup_kind_filter = None;
+                }
+                for (k, n, bytes) in &kind_summary {
+                    let active = self.cleanup_kind_filter == Some(*k);
+                    let btn = egui::Button::new(format!(
+                        "{} · {} · {}",
+                        k.label(),
+                        n,
+                        human_size(*bytes)
+                    ))
+                    .selected(active);
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(format!("Show only: {}", k.label()))
+                        .clicked()
+                    {
+                        self.cleanup_kind_filter = if active { None } else { Some(*k) };
+                    }
+                }
+            });
+        }
         enum Act {
             Inspect(PathBuf),
             Trash(PathBuf),
             Archive(PathBuf),
             Open(PathBuf),
         }
+        // Sections: by kind when a chip filter is active, else by verdict.
+        let mut sections: Vec<(String, Vec<&Candidate>)> = Vec::new();
+        if let Some(kf) = self.cleanup_kind_filter {
+            let items: Vec<&Candidate> = analysis
+                .candidates
+                .iter()
+                .filter(|c| c.kind == kf)
+                .collect();
+            sections.push((format!("{} ({})", kf.label(), items.len()), items));
+        } else {
+            for verdict in [Verdict::Delete, Verdict::Archive, Verdict::Caution, Verdict::Keep] {
+                let group: Vec<&Candidate> = analysis
+                    .candidates
+                    .iter()
+                    .filter(|c| c.verdict == verdict)
+                    .collect();
+                if group.is_empty() {
+                    continue;
+                }
+                let heading = match verdict {
+                    Verdict::Delete => "🟢 Safe to delete — regenerable or redundant",
+                    Verdict::Archive => "🔵 Safe to archive — zip away, original goes to Trash",
+                    Verdict::Caution => "🟡 Caution — review by hand",
+                    Verdict::Keep => "🛡 Kept — protected (system / program / in use)",
+                };
+                sections.push((heading.to_string(), group));
+            }
+        }
         let mut act: Option<Act> = None;
         let selected = self.selected.clone();
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for verdict in [Verdict::Delete, Verdict::Archive, Verdict::Caution, Verdict::Keep] {
-                    let group: Vec<&Candidate> = analysis
-                        .candidates
-                        .iter()
-                        .filter(|c| c.verdict == verdict)
-                        .collect();
-                    if group.is_empty() {
-                        continue;
-                    }
+                for (heading, group) in &sections {
                     let (shown, total_n) = (group.len().min(200), group.len());
                     ui.separator();
-                    let heading = match verdict {
-                        Verdict::Delete => "🟢 Safe to delete — regenerable or redundant",
-                        Verdict::Archive => "🔵 Safe to archive — zip away, original goes to Trash",
-                        Verdict::Caution => "🟡 Caution — review by hand",
-                        Verdict::Keep => "🛡 Kept — protected (system / program / in use)",
-                    };
                     ui.label(RichText::new(format!("{heading} ({total_n})")).strong());
                     if total_n > shown {
                         ui.small(format!("Showing largest {shown} of {total_n} — lower the min size or inspect & act, then re-run."));
+                    }
+                    if group.is_empty() {
+                        ui.label("Nothing left in this category — pick All or another chip above.");
                     }
                     for c in group.iter().take(shown) {
                         let is_sel = selected.as_deref() == Some(c.path.as_path());
@@ -3055,15 +3119,22 @@ impl FileMapApp {
                             } else if resp.clicked() {
                                 act = Some(Act::Inspect(c.path.clone()));
                             }
-                            ui.label(RichText::new(verdict.label()).small());
-                            if verdict != Verdict::Keep {
+                            ui.label(RichText::new(c.verdict.label()).small());
+                            if c.kind != CleanupKind::Unknown {
+                                ui.label(
+                                    RichText::new(c.kind.label())
+                                        .small()
+                                        .color(Color32::from_rgb(150, 160, 180)),
+                                );
+                            }
+                            if c.verdict != Verdict::Keep {
                                 if ui.button("Inspect").clicked() {
                                     act = Some(Act::Inspect(c.path.clone()));
                                 }
                                 if ui.button("🗑 Trash").clicked() {
                                     act = Some(Act::Trash(c.path.clone()));
                                 }
-                                if verdict == Verdict::Archive
+                                if c.verdict == Verdict::Archive
                                     && ui.button("📦 Archive + Trash").clicked()
                                 {
                                     act = Some(Act::Archive(c.path.clone()));

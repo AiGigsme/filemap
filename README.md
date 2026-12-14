@@ -66,7 +66,10 @@ Prebuilt assets are attached to each [GitHub Release](https://github.com/AiGigsm
   **Caution** (inspect first, no one-click action), and **Kept/protected**
   (system paths, files inside `.app` bundles, toolchain/Python-package
   dirs, and anything currently open per `lsof`). Every row shows its
-  reasons; Trash/Archive actions always confirm first. Headless:
+  reasons and category; filter chips at the top browse by type
+  (Caches / Duplicates / Installers / Old & unused / Build output / …)
+  with per-type counts and reclaimable sizes. Trash/Archive actions
+  always confirm first. Headless:
   `./target/release/filemap --analyze ~/Downloads 10`.
 
 - **🤖 Ollama + AI** — two halves:
