@@ -358,8 +358,9 @@ pub fn analyze_files(
 ) -> Analysis {
     let now = opts.now;
     let dups = duplicate_map(files, 1_000_000);
-    // Which path is the "keeper" for each duplicate group: earliest
-    // mtime wins (the original predates the copy), then shortest path.
+    // Which path is the "keeper" for each duplicate group: most recent
+    // mtime wins (user-confirmed 2026-12-14: keep the newest-dated copy,
+    // delete the older extra copies), then shortest path.
     let mtime_of = |p: &Path| -> Option<SystemTime> {
         files.iter().find(|f| &f.path == p).and_then(|f| f.mtime)
     };
@@ -367,8 +368,8 @@ pub fn analyze_files(
     for (_k, group) in &dups {
         let mut sorted = group.clone();
         sorted.sort_by(|a, b| {
-            mtime_of(a)
-                .cmp(&mtime_of(b))
+            mtime_of(b)
+                .cmp(&mtime_of(a))
                 .then_with(|| a.as_os_str().len().cmp(&b.as_os_str().len()))
         });
         if let Some(keeper) = sorted.first() {
@@ -410,7 +411,7 @@ pub fn analyze_files(
                 "identical duplicate (same size + content hash) of {}",
                 keeper.display()
             ));
-            reasons.push("this copy is redundant — the original is kept".into());
+            reasons.push("this copy is redundant — the most recent copy is kept".into());
         } else if ["dmg", "pkg", "iso", "msi"].contains(&ext_of(&f.path).as_str()) {
             kind = CleanupKind::Installer;
             let installed = installer_match(&f.path, &opts.installed_apps);
@@ -642,15 +643,19 @@ mod tests {
         assert_eq!(find(&a, "Foo-1.2.dmg").unwrap().kind, CleanupKind::Installer);
         let dmg = find(&a, "Foo-1.2.dmg").unwrap();
         assert_eq!(dmg.verdict, Verdict::Delete, "reasons: {:?}", dmg.reasons);
-        // Identical pdfs: the Downloads copy is the redundant one.
-        let dup = find(&a, "report (1).pdf").unwrap();
+        // Identical pdfs: most recent copy wins — the Downloads copy
+        // (age 2d) is kept, the older a/ copy (age 400d) is redundant.
+        let dup = find(&a, "report.pdf").unwrap();
         assert_eq!(dup.verdict, Verdict::Delete);
-        assert!(dup.duplicate_of.is_some());
-        let orig = find(&a, "report.pdf").unwrap();
+        assert_eq!(
+            dup.duplicate_of.as_deref(),
+            Some(r.join("Downloads/report (1).pdf").as_path())
+        );
+        let orig = find(&a, "report (1).pdf").unwrap();
         assert_ne!(orig.verdict, Verdict::Delete);
         assert_eq!(find(&a, "movie.mp4").unwrap().verdict, Verdict::Archive);
         assert_eq!(find(&a, "movie.mp4").unwrap().kind, CleanupKind::OldLarge);
-        assert_eq!(find(&a, "report (1).pdf").unwrap().kind, CleanupKind::Duplicate);
+        assert_eq!(find(&a, "report.pdf").unwrap().kind, CleanupKind::Duplicate);
         assert_eq!(find(&a, "big.zip").unwrap().verdict, Verdict::Caution);
         assert_eq!(find(&a, "big.zip").unwrap().kind, CleanupKind::Unknown);
         assert_eq!(find(&a, "myapp").unwrap().verdict, Verdict::Keep);

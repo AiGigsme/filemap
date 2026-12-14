@@ -3246,7 +3246,7 @@ impl FileMapApp {
                     if group.iter().any(|c| c.kind == CleanupKind::Duplicate) {
                         ui.label(
                             RichText::new(
-                                "♻ Duplicates note: files marked Duplicates are EXTRA copies — an identical copy is KEPT and is NOT listed here. Deleting an extra below keeps the kept copy untouched. Kept copy = the earliest-dated copy in each identical set (then shortest path); each row names its kept copy.",
+                                "♻ Duplicates note: files marked Duplicates are EXTRA copies — an identical copy is KEPT and is NOT listed here. Deleting an extra below keeps the kept copy untouched. Kept copy = the most-recently-dated copy in each identical set (then shortest path); each row names its kept copy.",
                             )
                             .strong()
                             .color(Color32::from_rgb(120, 200, 240)),
