@@ -339,6 +339,10 @@ struct FileMapApp {
     /// the other control.
     cat_filter: Option<&'static str>,
     cleanup_kind_filter: Option<CleanupKind>,
+    /// When true, CleanUp rows are toggle-selectable and "Select All"/"Delete All Selected" appear.
+    cleanup_multi_select: bool,
+    /// Paths currently selected for batch operations in CleanUp mode.
+    cleanup_selected: Vec<PathBuf>,
 }
 
 fn home_path() -> PathBuf {
@@ -441,6 +445,8 @@ impl FileMapApp {
             fileop_done: 0,
             cat_filter: None,
             cleanup_kind_filter: None,
+            cleanup_multi_select: false,
+            cleanup_selected: Vec::new(),
         };
         if auto_scan {
             app.start_scan();
@@ -3059,6 +3065,54 @@ impl FileMapApp {
                 }
             });
         }
+
+        // Multi-select controls for CleanUp batch operations.
+        ui.horizontal(|ui| {
+            let multi_txt = if self.cleanup_multi_select {
+                " Done"
+            } else {
+                " Multi"
+            };
+            if ui.button(format!("{} {}", multi_txt, "Select")).on_hover_text(
+                "Toggle multi-select mode for batch selection",
+            ).clicked() {
+                self.cleanup_multi_select = !self.cleanup_multi_select;
+                if !self.cleanup_multi_select {
+                    self.cleanup_selected.clear();
+                }
+            };
+            if self.cleanup_multi_select {
+                let all_sel = self.cleanup_selected.len() == analysis.candidates.len()
+                    && !analysis.candidates.is_empty();
+                if ui.button(if all_sel { "Deselect All" } else { "Select All" })
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if all_sel {
+                        self.cleanup_selected.clear();
+                    } else {
+                        self.cleanup_selected =
+                            analysis.candidates.iter().map(|c| c.path.clone()).collect();
+                    }
+                }
+                if !self.cleanup_selected.is_empty() {
+                    if ui.button(format!(
+                        "Delete All Selected ({})",
+                        self.cleanup_selected.len()
+                    ))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                    {
+                        for path in &self.cleanup_selected {
+                            self.confirm = Some(Confirm::Trash(path.clone()));
+                        }
+                        self.cleanup_selected.clear();
+                        self.cleanup_multi_select = false;
+                    }
+                }
+            }
+        });
+
         enum Act {
             Inspect(PathBuf),
             Trash(PathBuf),
@@ -3109,7 +3163,13 @@ impl FileMapApp {
                         ui.label("Nothing left in this category — pick All or another chip above.");
                     }
                     for c in group.iter().take(shown) {
-                        let is_sel = selected.as_deref() == Some(c.path.as_path());
+                        let is_multisel = self.cleanup_multi_select
+                            && self.cleanup_selected.contains(&c.path);
+                        let is_sel = if self.cleanup_multi_select {
+                            is_multisel
+                        } else {
+                            selected.as_deref() == Some(c.path.as_path())
+                        };
                         ui.horizontal(|ui| {
                             let resp = ui
                                 .selectable_label(is_sel, format!("{}  {}", human_size(c.size), c.name))
@@ -3117,7 +3177,17 @@ impl FileMapApp {
                             if resp.double_clicked() {
                                 act = Some(Act::Open(c.path.clone()));
                             } else if resp.clicked() {
-                                act = Some(Act::Inspect(c.path.clone()));
+                                if self.cleanup_multi_select {
+                                    if is_multisel {
+                                        self.cleanup_selected.retain(|p| *p != c.path);
+                                    } else {
+                                        self.cleanup_selected.push(c.path.clone());
+                                    }
+                                    // Redraw with updated selection
+                                    ui.ctx().request_repaint();
+                                } else {
+                                    act = Some(Act::Inspect(c.path.clone()));
+                                }
                             }
                             ui.label(RichText::new(c.verdict.label()).small());
                             if c.kind != CleanupKind::Unknown {
