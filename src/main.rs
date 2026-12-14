@@ -2966,6 +2966,21 @@ impl FileMapApp {
 
     // ---------------------------------------------------------- analyzer
 
+    /// Actionable (not protected-Keep) candidate paths for a group filter,
+    /// or for all groups when `filter` is None. Used by the group chips
+    /// (click a chip = select that whole group) and by "Select All".
+    fn actionable_paths_for_kind(
+        candidates: &[Candidate],
+        filter: Option<CleanupKind>,
+    ) -> Vec<PathBuf> {
+        candidates
+            .iter()
+            .filter(|c| filter.is_none_or(|kf| c.kind == kf))
+            .filter(|c| c.verdict != Verdict::Keep)
+            .map(|c| c.path.clone())
+            .collect()
+    }
+
     fn show_analyzer(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("CleanUp").strong());
@@ -3030,8 +3045,9 @@ impl FileMapApp {
                 human_size(analysis.kept_bytes)
             ));
         });
-        // Kind filter chips: browse results by type (caches, duplicates,
-        // installers, old & unused, …) — click again to clear.
+        // Kind group chips: click a chip to show only that group AND select
+        // all of it for the bulk buttons below; click it again to deselect
+        // the group. ("All" selects every actionable item.)
         let kind_summary: Vec<(CleanupKind, usize, u64)> = CleanupKind::all()
             .iter()
             .filter_map(|k| {
@@ -3051,9 +3067,17 @@ impl FileMapApp {
                 if ui
                     .add(egui::Button::new("All").selected(all_active))
                     .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Show everything AND select all actionable items for bulk actions")
                     .clicked()
                 {
                     self.cleanup_kind_filter = None;
+                    self.cleanup_multi_select = true;
+                    self.cleanup_selected =
+                        Self::actionable_paths_for_kind(&analysis.candidates, None);
+                    self.status = format!(
+                        "Selected {} actionable items (all groups) — Select All/Delete act on these.",
+                        self.cleanup_selected.len()
+                    );
                 }
                 for (k, n, bytes) in &kind_summary {
                     let active = self.cleanup_kind_filter == Some(*k);
@@ -3067,10 +3091,38 @@ impl FileMapApp {
                     if ui
                         .add(btn)
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(format!("Show only: {}", k.label()))
+                        .on_hover_text(format!(
+                            "Click: show only {} and SELECT all of it for bulk actions. Click again: deselect this group.",
+                            k.label()
+                        ))
                         .clicked()
                     {
-                        self.cleanup_kind_filter = if active { None } else { Some(*k) };
+                        if active {
+                            self.cleanup_kind_filter = None;
+                            let grp = Self::actionable_paths_for_kind(
+                                &analysis.candidates,
+                                Some(*k),
+                            );
+                            self.cleanup_selected.retain(|p| !grp.contains(p));
+                            self.status = format!(
+                                "Deselected {} group ({} items removed from selection).",
+                                k.label(),
+                                grp.len()
+                            );
+                        } else {
+                            self.cleanup_kind_filter = Some(*k);
+                            self.cleanup_multi_select = true;
+                            self.cleanup_selected = Self::actionable_paths_for_kind(
+                                &analysis.candidates,
+                                Some(*k),
+                            );
+                            self.status = format!(
+                                "Selected {} {} items ({}) — Delete All Selected acts on these. Click the chip again to deselect the group.",
+                                self.cleanup_selected.len(),
+                                k.label(),
+                                human_size(*bytes)
+                            );
+                        }
                     }
                 }
             });
@@ -3098,16 +3150,10 @@ impl FileMapApp {
                 // are actionable (not protected Keep), so a bulk Trash never
                 // sweeps up system/program/in-use files. Users then deselect
                 // the ones they recognise and want to keep.
-                let selectable: Vec<PathBuf> = analysis
-                    .candidates
-                    .iter()
-                    .filter(|c| {
-                        self.cleanup_kind_filter
-                            .is_none_or(|kf| c.kind == kf)
-                    })
-                    .filter(|c| c.verdict != Verdict::Keep)
-                    .map(|c| c.path.clone())
-                    .collect();
+                let selectable = Self::actionable_paths_for_kind(
+                    &analysis.candidates,
+                    self.cleanup_kind_filter,
+                );
                 let all_sel = !selectable.is_empty()
                     && selectable.iter().all(|p| self.cleanup_selected.contains(p));
                 if ui
@@ -3197,6 +3243,15 @@ impl FileMapApp {
                     if total_n > shown {
                         ui.small(format!("Showing largest {shown} of {total_n} — lower the min size or inspect & act, then re-run."));
                     }
+                    if group.iter().any(|c| c.kind == CleanupKind::Duplicate) {
+                        ui.label(
+                            RichText::new(
+                                "♻ Duplicates note: files marked Duplicates are EXTRA copies — an identical copy is KEPT and is NOT listed here. Deleting an extra below keeps the kept copy untouched. Kept copy = the earliest-dated copy in each identical set (then shortest path); each row names its kept copy.",
+                            )
+                            .strong()
+                            .color(Color32::from_rgb(120, 200, 240)),
+                        );
+                    }
                     if group.is_empty() {
                         ui.label("Nothing left in this category — pick All or another chip above.");
                     }
@@ -3256,6 +3311,15 @@ impl FileMapApp {
                             }
                         });
                         ui.label(RichText::new(c.path.display().to_string()).small().monospace());
+                        if let Some(keeper) = &c.duplicate_of {
+                            ui.label(
+                                RichText::new(format!(
+                                    "♻ Extra copy — kept copy (not listed here, stays untouched): {}",
+                                    keeper.display()
+                                ))
+                                .strong(),
+                            );
+                        }
                         ui.label(
                             RichText::new(c.reasons.join(" · ")).small().color(Color32::from_rgb(170, 180, 200)),
                         );
@@ -4626,6 +4690,40 @@ mod tests {
     /// button row — used to balloon the panel frame-by-frame and
     /// squeeze the treemap/CentralPanel into a narrow strip, with
     /// Inspector buttons/text covered or clipped).
+    #[test]
+    fn chip_selection_picks_actionable_group_only() {
+        let cand = |path: &str, kind: CleanupKind, verdict: Verdict| Candidate {
+            path: PathBuf::from(path),
+            name: path.into(),
+            size: 10,
+            allocated: 10,
+            age_days: None,
+            verdict,
+            kind,
+            reasons: Vec::new(),
+            duplicate_of: None,
+        };
+        let all = vec![
+            cand("/a", CleanupKind::Cache, Verdict::Delete),
+            cand("/b", CleanupKind::Cache, Verdict::Keep),
+            cand("/c", CleanupKind::Duplicate, Verdict::Delete),
+            cand("/d", CleanupKind::Duplicate, Verdict::Archive),
+        ];
+        assert_eq!(
+            FileMapApp::actionable_paths_for_kind(&all, Some(CleanupKind::Cache)),
+            vec![PathBuf::from("/a")],
+            "group chip selects only that group, protected Keep skipped"
+        );
+        assert_eq!(
+            FileMapApp::actionable_paths_for_kind(&all, None).len(),
+            3,
+            "All chip selects every actionable item"
+        );
+        assert!(
+            FileMapApp::actionable_paths_for_kind(&all, Some(CleanupKind::Log)).is_empty()
+        );
+    }
+
     #[test]
     fn inspector_panel_stays_capped_with_detail_shown() {
         // Isolate settings file I/O from the real ~/.filemap.
