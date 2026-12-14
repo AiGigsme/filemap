@@ -215,7 +215,11 @@ fn has_component(path: &Path, needle: &str) -> bool {
 }
 
 fn path_str(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+    // Normalize to forward slashes: the needle checks below use
+    // "/..." substrings, which never match Windows scan paths
+    // (built with `\` separators) — that left protected model
+    // stores unprotected (and hashed) on Windows.
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// Why a file is protected (Keep), if any hard rule applies.
@@ -754,6 +758,11 @@ mod tests {
         assert!(protected_reason(Path::new("/Applications/Foo.app/Contents/x")).is_some());
         assert!(protected_reason(Path::new("/Users/x/Documents/notes.txt")).is_none());
         // Content-addressed model stores + VM disks from real scans:
+        // Windows-style separators must match the "/" needles too.
+        assert!(
+            protected_reason(Path::new(r"C:\Users\x\models\diffusion_models\m.bin")).is_some(),
+            "backslash path not protected"
+        );
         for p in [
             "/Users/x/.ollama/models/blobs/sha256-30e51a7cb1cf1333b9e298b90b4c7790fe2572d8736b002482a0ac96328a2ffb",
             "/Users/x/.cache/huggingface/hub/models--m--x/blobs/abc123",
