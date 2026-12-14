@@ -127,6 +127,7 @@ impl UiSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Treemap,
+    Folders,
     Files,
     Largest,
     Types,
@@ -191,6 +192,8 @@ struct Snapshot {
     hidden_name: bool,
     hidden_flag: bool,
     link_target: Option<PathBuf>,
+    subtree_files: usize,
+    subtree_dirs: usize,
 }
 
 impl Snapshot {
@@ -209,6 +212,8 @@ impl Snapshot {
             hidden_name: n.hidden_name,
             hidden_flag: n.hidden_flag,
             link_target: n.link_target.clone(),
+            subtree_files: n.subtree_files,
+            subtree_dirs: n.subtree_dirs,
         }
     }
     fn is_hidden(&self) -> bool {
@@ -1855,6 +1860,7 @@ impl FileMapApp {
             }
         };
         set(self, View::Treemap, "🗺 Treemap", ui);
+        set(self, View::Folders, "📁 Folders", ui);
         set(self, View::Files, "📃 Files", ui);
         set(self, View::Largest, "⬆ Largest", ui);
         set(self, View::Types, "🧩 Types", ui);
@@ -1982,6 +1988,7 @@ impl FileMapApp {
         }
         match self.view {
             View::Treemap => self.show_treemap(ui),
+            View::Folders => self.show_folders(ui),
             View::Files => self.show_files(ui),
             View::Largest => self.show_largest(ui),
             View::Types => self.show_types(ui),
@@ -2119,37 +2126,7 @@ impl FileMapApp {
 
     // ------------------------------------------------------------- files
 
-    fn show_files(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let sort_btn = |ui: &mut egui::Ui, app: &mut Self, key: SortKey, label: &str| {
-                let active = app.sort == key;
-                let text = if active {
-                    if app.sort_asc {
-                        format!("{label} ▲")
-                    } else {
-                        format!("{label} ▼")
-                    }
-                } else {
-                    label.into()
-                };
-                if ui.selectable_label(active, text).clicked() {
-                    if app.sort == key {
-                        app.sort_asc = !app.sort_asc;
-                    } else {
-                        app.sort = key;
-                        app.sort_asc = matches!(key, SortKey::Name);
-                    }
-                    app.generation += 1;
-                }
-            };
-            sort_btn(ui, self, SortKey::Name, "Name");
-            sort_btn(ui, self, SortKey::Size, "Size");
-            sort_btn(ui, self, SortKey::Modified, "Modified");
-            sort_btn(ui, self, SortKey::Perms, "Permissions");
-            ui.separator();
-            ui.label("double-click folder = drill in · double-click file = open · ☑ = bulk select");
-        });
-        // Bulk-action bar (appears once anything is checked).
+    fn show_bulk_bar(&mut self, ui: &mut egui::Ui) {
         if !self.checked.is_empty() {
             let (count, total_size) = match &self.result {
                 Some(r) => {
@@ -2186,6 +2163,236 @@ impl FileMapApp {
             });
             ui.small("Bulk actions confirm first and list every path. Archive applies to files only (folders skipped).");
         }
+    }
+
+    fn show_folders(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("📁 {}", self.focus.display())).strong());
+            let sort_btn = |ui: &mut egui::Ui, app: &mut Self, key: SortKey, label: &str| {
+                let active = app.sort == key;
+                let text = if active {
+                    if app.sort_asc {
+                        format!("{label} ▲")
+                    } else {
+                        format!("{label} ▼")
+                    }
+                } else {
+                    label.into()
+                };
+                if ui.selectable_label(active, text).clicked() {
+                    if app.sort == key {
+                        app.sort_asc = !app.sort_asc;
+                    } else {
+                        app.sort = key;
+                        app.sort_asc = matches!(key, SortKey::Name);
+                    }
+                    app.generation += 1;
+                }
+            };
+            sort_btn(ui, self, SortKey::Name, "Name");
+            sort_btn(ui, self, SortKey::Size, "Size");
+            sort_btn(ui, self, SortKey::Modified, "Modified");
+            ui.separator();
+            ui.label("double-click folder = open it · ☑ = bulk select · folder sizes are recursive totals");
+        });
+        self.show_bulk_bar(ui);
+
+        struct FRow {
+            name: String,
+            path: PathBuf,
+            kind: Kind,
+            size: u64,
+            allocated: u64,
+            subtree_files: usize,
+            subtree_dirs: usize,
+            mode: u32,
+            uid: u32,
+            gid: u32,
+            mtime: Option<SystemTime>,
+            hidden: bool,
+            ext: String,
+            category: &'static str,
+        }
+        let use_alloc = self.settings.use_allocated;
+        let total_root = self.root_total();
+        let q = self.search.trim().to_lowercase();
+        let mut rows: Vec<FRow> = Vec::new();
+        if let Some(r) = &self.result {
+            if let Some(focus) = r.root.find(&self.focus).or(Some(&r.root)) {
+                for c in &focus.children {
+                    if !self.visible(c) {
+                        continue;
+                    }
+                    if !q.is_empty() && !c.name.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    rows.push(FRow {
+                        name: c.name.clone(),
+                        path: c.path.clone(),
+                        kind: c.kind,
+                        size: c.size,
+                        allocated: c.allocated,
+                        subtree_files: c.subtree_files,
+                        subtree_dirs: c.subtree_dirs,
+                        mode: c.mode,
+                        uid: c.uid,
+                        gid: c.gid,
+                        mtime: c.mtime,
+                        hidden: c.is_hidden(),
+                        ext: c.extension(),
+                        category: category_label(c),
+                    });
+                }
+            }
+        }
+        match self.sort {
+            SortKey::Name => {
+                rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                if !self.sort_asc {
+                    rows.reverse();
+                }
+            }
+            SortKey::Size => {
+                let key = |r: &FRow| if use_alloc { r.allocated } else { r.size };
+                if self.sort_asc {
+                    rows.sort_by_key(key);
+                } else {
+                    rows.sort_by_key(|r| std::cmp::Reverse(key(r)));
+                }
+            }
+            SortKey::Modified => {
+                rows.sort_by_key(|r| r.mtime);
+                if !self.sort_asc {
+                    rows.reverse();
+                }
+            }
+            SortKey::Perms => {}
+        }
+        let n_dirs = rows.iter().filter(|r| r.kind == Kind::Dir).count();
+        let n_files = rows.iter().filter(|r| r.kind == Kind::File).count();
+        let sum: u64 = rows
+            .iter()
+            .map(|r| if use_alloc { r.allocated } else { r.size })
+            .sum();
+        ui.small(format!(
+            "{n_dirs} folder(s) · {n_files} file(s) here · {} total (recursive)",
+            human_size(sum)
+        ));
+        if rows.is_empty() {
+            ui.label("(empty — nothing in this folder matches the current filters)");
+            return;
+        }
+        let selected = self.selected.clone();
+        let checked = self.checked.clone();
+        let mut activate: Option<(PathBuf, bool)> = None;
+        let mut select: Option<PathBuf> = None;
+        let mut toggle_checked: Option<PathBuf> = None;
+        ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("folders_grid")
+                    .num_columns(10)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for row in &rows {
+                            let mut is_checked = checked.contains(&row.path);
+                            if ui.checkbox(&mut is_checked, "").changed() {
+                                toggle_checked = Some(row.path.clone());
+                            }
+                            let is_sel = selected.as_deref() == Some(row.path.as_path());
+                            let icon = match row.kind {
+                                Kind::Dir => "📁",
+                                Kind::Symlink => "🔗",
+                                Kind::File => "📄",
+                                Kind::Other => "•",
+                            };
+                            let resp = ui
+                                .selectable_label(is_sel, format!("{icon} {}", row.name))
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if resp.double_clicked() {
+                                activate = Some((row.path.clone(), row.kind == Kind::Dir));
+                            } else if resp.clicked() {
+                                select = Some(row.path.clone());
+                            }
+                            let sz = if use_alloc { row.allocated } else { row.size };
+                            ui.label(human_size(sz)).on_hover_text(format!("{} bytes", sz));
+                            ui.label(pct_of(sz, total_root));
+                            if row.kind == Kind::Dir {
+                                let inner_dirs = row.subtree_dirs.saturating_sub(1);
+                                ui.label(format!("{} files · {} folders", row.subtree_files, inner_dirs));
+                            } else {
+                                ui.label("—");
+                            }
+                            ui.label(match row.kind {
+                                Kind::Dir => "folder".into(),
+                                Kind::Symlink => "symlink".into(),
+                                Kind::File => {
+                                    if row.ext.is_empty() {
+                                        row.category.into()
+                                    } else {
+                                        format!(".{} · {}", row.ext, row.category)
+                                    }
+                                }
+                                Kind::Other => "special".into(),
+                            });
+                            ui.label(row.mtime.map(fmt_time).unwrap_or_else(|| "—".into()));
+                            ui.label(RichText::new(perm_string_full(row.kind, row.mode)).monospace());
+                            ui.label(format!("{}:{}", row.uid, row.gid));
+                            if row.hidden {
+                                ui.label(RichText::new("hidden").small());
+                            } else {
+                                ui.label("");
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if let Some(p) = toggle_checked {
+            if self.checked.contains(&p) {
+                self.checked.remove(&p);
+            } else {
+                self.checked.insert(p);
+            }
+        }
+        if let Some(p) = select {
+            self.select(p);
+        }
+        if let Some((p, is_dir)) = activate {
+            self.activate(p, is_dir);
+        }
+    }
+
+    fn show_files(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let sort_btn = |ui: &mut egui::Ui, app: &mut Self, key: SortKey, label: &str| {
+                let active = app.sort == key;
+                let text = if active {
+                    if app.sort_asc {
+                        format!("{label} ▲")
+                    } else {
+                        format!("{label} ▼")
+                    }
+                } else {
+                    label.into()
+                };
+                if ui.selectable_label(active, text).clicked() {
+                    if app.sort == key {
+                        app.sort_asc = !app.sort_asc;
+                    } else {
+                        app.sort = key;
+                        app.sort_asc = matches!(key, SortKey::Name);
+                    }
+                    app.generation += 1;
+                }
+            };
+            sort_btn(ui, self, SortKey::Name, "Name");
+            sort_btn(ui, self, SortKey::Size, "Size");
+            sort_btn(ui, self, SortKey::Modified, "Modified");
+            sort_btn(ui, self, SortKey::Perms, "Permissions");
+            ui.separator();
+            ui.label("double-click folder = drill in · double-click file = open · ☑ = bulk select");
+        });
+        self.show_bulk_bar(ui);
         let use_alloc_pre = self.settings.use_allocated;
         let selected_pre = self.selected.clone();
         let checked_pre = self.checked.clone();
@@ -3136,6 +3343,14 @@ impl FileMapApp {
                 ui.label(format!("{} bytes", snap.allocated));
                 ui.label("% of scan root");
                 ui.label(self.pct(sz));
+                if snap.kind == Kind::Dir {
+                    ui.label("Contents (recursive)");
+                    ui.label(format!(
+                        "{} files · {} folders",
+                        snap.subtree_files,
+                        snap.subtree_dirs.saturating_sub(1)
+                    ));
+                }
                 if let Some(m) = snap.mtime {
                     ui.label("Modified (UTC)");
                     ui.label(fmt_time(m));

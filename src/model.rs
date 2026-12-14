@@ -39,6 +39,10 @@ pub struct Node {
     pub hidden_name: bool,
     /// macOS UF_HIDDEN flag (chflags), where reported by stat.
     pub hidden_flag: bool,
+    /// Files in this subtree, including self when a file.
+    pub subtree_files: usize,
+    /// Directories in this subtree, including self when a dir.
+    pub subtree_dirs: usize,
     pub children: Vec<Node>,
 }
 
@@ -239,7 +243,8 @@ pub fn scan(
     // Cancel/limit no longer discards the tree: partial results are far
     // more useful (and less alarming) than an empty screen.
     let partial = ctx.cancelled || ctx.truncated;
-    let node = node.ok_or_else(|| format!("cannot read {}", root.display()))?;
+    let mut node = node.ok_or_else(|| format!("cannot read {}", root.display()))?;
+    recompute_sizes(&mut node);
     let stats = collect_stats(&node);
     Ok(ScanResult {
         root: node,
@@ -316,6 +321,8 @@ fn build(
         hidden_name,
         // Dotfiles are already known-hidden; skip the extra lstat there.
         hidden_flag: !hidden_name && uf_hidden(path),
+        subtree_files: if kind == Kind::File { 1 } else { 0 },
+        subtree_dirs: if kind == Kind::Dir { 1 } else { 0 },
         children: Vec::new(),
     };
 
@@ -602,26 +609,29 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
 // ------------------------------------------------------------ tree edits
 
 pub fn recompute_sizes(node: &mut Node) -> (u64, u64) {
-    if node.kind != Kind::Dir || node.children.is_empty() && node.size != 0 {
-        // Leaf (or scanned-but-truncated dir with 0): keep own accounting
-        // only for non-dirs; dirs are always the sum of children.
-        if node.kind != Kind::Dir {
-            return (node.size, node.allocated);
-        }
-    }
     if node.kind == Kind::Dir {
+        // Dirs are always the sum of children (size, allocated, counts).
         let mut s: u64 = 0;
         let mut a: u64 = 0;
+        let mut fc: usize = 0;
+        let mut dc: usize = 1; // self
         for c in &mut node.children {
             let (cs, ca) = recompute_sizes(c);
             s = s.saturating_add(cs);
             a = a.saturating_add(ca);
+            fc += c.subtree_files;
+            dc += c.subtree_dirs;
         }
         node.size = s;
         node.allocated = a;
-        return (s, a);
+        node.subtree_files = fc;
+        node.subtree_dirs = dc;
+        (s, a)
+    } else {
+        node.subtree_files = if node.kind == Kind::File { 1 } else { 0 };
+        node.subtree_dirs = 0;
+        (node.size, node.allocated)
     }
-    (node.size, node.allocated)
 }
 
 /// Remove the node at `path` from its parent; returns true if removed.
@@ -1225,6 +1235,10 @@ mod tests {
         let node = scan_subtree(root).unwrap();
         let sub = node.find(&root.join("sub")).unwrap();
         assert_eq!(sub.size, 10);
+        assert_eq!(sub.subtree_files, 1);
+        assert_eq!(sub.subtree_dirs, 1);
+        assert_eq!(node.subtree_files, 3); // a.txt + .hidden + sub/b.bin
+        assert!(node.subtree_dirs >= 2, "root+sub dirs: {}", node.subtree_dirs);
         let stats = collect_stats(&node);
         assert_eq!(stats.files, 3);
         assert!(stats.dirs >= 1);

@@ -44,6 +44,10 @@ Prebuilt assets are attached to each [GitHub Release](https://github.com/AiGigsm
 - **🗺 Treemap** — nested rectangles, area ∝ size. Hover shows path,
   size/% of root, permissions, modified time. Click selects; double-click
   a folder drills in, double-click a file opens it. Hidden files dimmed.
+- **📁 Folders** — classic folder browser: only the current folder's
+  contents, subfolders with recursive total sizes and file/folder counts,
+  sortable, double-click to descend, ☑ bulk select + same bulk actions,
+  single-click loads the Inspector (with verdict badge).
 - **📃 Files** — full table (name, size, % of root, type, modified,
   permissions, owner, hidden) sortable by name/size/modified/permissions,
   with text filter and ☑ multi-select bulk actions (Trash / Archive+Trash /
