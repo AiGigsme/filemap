@@ -55,7 +55,7 @@ Prebuilt assets are attached to each [GitHub Release](https://github.com/AiGigsm
   first 3000 matches; refine to see more.
 - **⬆ Largest** — biggest files in the current folder with proportional bars.
 - **🧩 Types** — size by extension; click to filter map/lists by a type.
-- **🧹 Analyzer** — cleanup advice with evidence: **Safe to delete**
+- **🧹 CleanUp** (Analyzer) — cleanup advice with evidence: **Safe to delete**
   (caches, identical duplicates by size+content-hash, installers for apps
   already in `/Applications`, stale logs), **Safe to archive** (large
   untouched files — zips to `~/FileMapArchive`, original to Trash),

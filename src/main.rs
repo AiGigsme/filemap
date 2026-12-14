@@ -313,6 +313,9 @@ struct FileMapApp {
     /// Last Analyzer/file action outcome, shown as a banner in the
     /// Analyzer view so actions visibly take effect.
     analyzer_feedback: Option<String>,
+    /// Welcome-screen "Clean Up Disk" was clicked: when the scan it
+    /// started completes, open CleanUp and run it automatically.
+    pending_cleanup: bool,
 }
 
 fn home_path() -> PathBuf {
@@ -408,6 +411,7 @@ impl FileMapApp {
             checked: HashSet::new(),
             inspector_verdict: None,
             analyzer_feedback: None,
+            pending_cleanup: false,
         };
         if auto_scan {
             app.start_scan();
@@ -507,8 +511,14 @@ impl FileMapApp {
                     self.perm_for = None;
                     self.result = Some(r);
                     self.generation += 1;
+                    if self.pending_cleanup {
+                        self.pending_cleanup = false;
+                        self.view = View::Analyzer;
+                        self.run_analyzer();
+                    }
                 }
                 Err(e) => {
+                    self.pending_cleanup = false;
                     if e == "cancelled" {
                         self.set_status("Scan cancelled.");
                     } else {
@@ -892,7 +902,7 @@ impl FileMapApp {
         }
         self.analyzer_feedback = None;
         let Some(r) = &self.result else {
-            self.set_error("Scan something first, then run the analyzer.");
+            self.set_error("Scan something first, then run CleanUp.");
             return;
         };
         let mut all: Vec<&Node> = Vec::new();
@@ -913,7 +923,7 @@ impl FileMapApp {
         self.analyzer_rx = Some(rx);
         self.analyzer_running = true;
         self.analyzer_gen = self.generation;
-        self.set_status("Analyzer running — checking caches, duplicates, installers, age, and what's currently open (lsof)…");
+        self.set_status("CleanUp running — checking caches, duplicates, installers, age, and what's currently open (lsof)…");
         std::thread::spawn(move || {
             let a = analyze_files(&infos, &opts, &|p| open_by(p));
             let _ = tx.send(a);
@@ -931,7 +941,7 @@ impl FileMapApp {
                 self.analyzer_rx = None;
                 if let Some(a) = &self.analyzer {
                     self.set_status(format!(
-                        "Analyzer done: {} reclaimable by deleting, {} by archiving ({} protected/kept).",
+                        "CleanUp done: {} reclaimable by deleting, {} by archiving ({} protected/kept).",
                         human_size(a.delete_bytes),
                         human_size(a.archive_bytes),
                         a.kept_count
@@ -1865,7 +1875,7 @@ impl FileMapApp {
         set(self, View::Largest, "⬆ Largest", ui);
         set(self, View::Types, "🧩 Types", ui);
         if ui
-            .selectable_label(self.view == View::Analyzer, "🧹 Analyzer")
+            .selectable_label(self.view == View::Analyzer, "🧹 CleanUp")
             .on_hover_cursor(CursorIcon::PointingHand)
             .clicked()
         {
@@ -1957,7 +1967,22 @@ impl FileMapApp {
                          with its real permissions (rwx), owner and timestamps.",
                     );
                     ui.separator();
-                    ui.label("Getting started:  1) Scan  →  2) Click any block to inspect it  →  3) Check 🧹 Analyzer before deleting anything");
+                    ui.label("Getting started:  1) Scan  →  2) Click any block to inspect it  →  3) Check 🧹 CleanUp before deleting anything");
+                    if ui
+                        .add(egui::Button::new(RichText::new("🧹 Clean Up Disk").strong()).fill(Color32::from_rgb(35, 110, 70)))
+                        .on_hover_text("Scan your home folder, then automatically open CleanUp (the analyzer) with results ready — safe-to-delete, archive candidates, and protected files, each with reasons")
+                        .clicked()
+                    {
+                        self.pending_cleanup = true;
+                        self.view = View::Analyzer;
+                        self.path_input = home_path().display().to_string();
+                        if !self.scanning {
+                            self.start_scan();
+                            if self.error.is_some() {
+                                self.pending_cleanup = false;
+                            }
+                        }
+                    }
                     if ui
                         .add(egui::Button::new(RichText::new(format!("▶ Scan my home folder ({})", home_path().display())).strong()).fill(Color32::from_rgb(45, 95, 60)))
                         .clicked()
@@ -2734,7 +2759,7 @@ impl FileMapApp {
 
     fn show_analyzer(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Cleanup analyzer").strong());
+            ui.label(RichText::new("CleanUp").strong());
             ui.label("min size (MiB):");
             ui.add(
                 egui::DragValue::new(&mut self.analyzer_min_mb)
@@ -2744,7 +2769,7 @@ impl FileMapApp {
             if self.analyzer_running {
                 ui.spinner();
                 ui.label("analyzing…");
-            } else if ui.button(RichText::new("🧹 Run analyzer").strong()).clicked() {
+            } else if ui.button(RichText::new("🧹 Run CleanUp").strong()).clicked() {
                 self.run_analyzer();
             }
             ui.label("archive folder:");
@@ -2754,7 +2779,7 @@ impl FileMapApp {
             "Rules: system paths, files inside .app bundles, toolchain/Python-package dirs, and files open right now (checked with lsof) are protected. Caches, identical duplicates, installers for apps already installed, and stale logs are safe to trash. Large untouched files are archive candidates (zip + trash original). Everything shows its reasons — when in doubt, Inspect first.",
         );
         let Some(analysis) = self.analyzer.clone() else {
-            ui.label("Not run yet — press “Run analyzer” (it works on the current scan).");
+            ui.label("Not run yet — press “Run CleanUp” (it works on the current scan).");
             return;
         };
         if self.analyzer_gen != self.generation {
@@ -3083,7 +3108,7 @@ impl FileMapApp {
             if ui.button("Clear chat").clicked() {
                 self.chat_history.clear();
             }
-            ui.small("The model sees facts only (scan stats, analyzer verdicts, model list) — and is instructed: never delete blobs by hand, `ollama rm` only.");
+            ui.small("The model sees facts only (scan stats, CleanUp verdicts, model list) — and is instructed: never delete blobs by hand, `ollama rm` only.");
         });
         ui.add(
             TextEdit::multiline(&mut self.chat_input)
@@ -3289,7 +3314,7 @@ impl FileMapApp {
                     Verdict::Keep => Color32::from_rgb(170, 180, 200),
                 };
                 ui.label(
-                    RichText::new(format!("🧹 Analyzer: {}", c.verdict.label()))
+                    RichText::new(format!("🧹 CleanUp: {}", c.verdict.label()))
                         .strong()
                         .color(color),
                 );
@@ -3297,14 +3322,14 @@ impl FileMapApp {
                 // The action buttons further down always exist for any
                 // file — this badge is the app's actual safety opinion.
                 if c.verdict == Verdict::Caution || c.verdict == Verdict::Keep {
-                    ui.small("The delete buttons below are always available for files you personally recognize — the Analyzer is not recommending them here.");
+                    ui.small("The delete buttons below are always available for files you personally recognize — CleanUp is not recommending them here.");
                 }
             }
             (None, Kind::File) => {
-                ui.small("🧹 Analyzer: no safe-to-delete verdict for this file — treat as keep unless you personally recognize it and no app references it.");
+                ui.small("🧹 CleanUp: no safe-to-delete verdict for this file — treat as keep unless you personally recognize it and no app references it.");
             }
             (None, _) => {
-                ui.small("🧹 Analyzer verdicts apply to individual files — run the Analyzer tab to judge this folder's contents.");
+                ui.small("🧹 CleanUp verdicts apply to individual files — run the CleanUp tab to judge this folder's contents.");
             }
         }
         ui.horizontal(|ui| {
