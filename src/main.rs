@@ -1999,7 +1999,12 @@ impl FileMapApp {
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if self.scanning {
-                    let _ = ui.add(egui::ProgressBar::new(0.99).show_percentage());
+                    // Indeterminate pulsing bar — scan total is unknown,
+                    // so never fake a percentage (this used to jump
+                    // straight to a hardcoded 99%).
+                    let t = ui.ctx().input(|i| i.time);
+                    let frac = (0.5 + 0.5 * (t * 1.5).sin()) as f32;
+                    let _ = ui.add(egui::ProgressBar::new(frac).animate(true));
                     ui.label(format!("scanning… {} entries", self.progress_count));
                 } else if let Some(e) = &self.error {
                     ui.label(RichText::new(format!("⚠ {e}")).color(Color32::from_rgb(230, 120, 110)));
