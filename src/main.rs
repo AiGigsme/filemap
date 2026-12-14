@@ -1754,7 +1754,12 @@ impl eframe::App for FileMapApp {
 impl FileMapApp {
     fn show_toolbar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Wrapped rows: at the default 1440px window (and any
+            // narrower one) the scan controls + all view tabs +
+            // Settings + filter exceed the row width — unwrapped,
+            // the tabs past "Files" ran off the right edge and were
+            // unreachable. Wrapping keeps every control on screen.
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Scan:").strong());
                 let resp = ui.add(
                     TextEdit::singleline(&mut self.path_input)
@@ -1798,7 +1803,7 @@ impl FileMapApp {
                     self.search.clear();
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Drive:");
                 for v in self.volumes.clone() {
                     let label = v.display().to_string();
@@ -3565,8 +3570,17 @@ impl FileMapApp {
     // ---------------------------------------------------------- inspector
 
     fn show_inspector(&mut self, ui: &mut egui::Ui) {
+        // Cap the panel width: egui persists a side panel's size from
+        // its content rect, and the vertical ScrollArea expands to
+        // content width, so any unwrapped widget wider than the panel
+        // (long path, grid, button row) used to balloon this panel to
+        // the full window width — squeezing the treemap to a strip
+        // and covering Inspector controls. max_size also clamps any
+        // previously persisted oversized panel rect on load.
         egui::Panel::right("inspector")
             .default_size(340.0)
+            .min_size(260.0)
+            .max_size(520.0)
             .resizable(true)
             .show(ui, |ui| {
                 ScrollArea::vertical()
@@ -3630,7 +3644,10 @@ impl FileMapApp {
 
     fn show_inspector_item(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         // Exit-the-detail controls first, so "go back to the list" is obvious.
-        ui.horizontal(|ui| {
+        // Wrapped (not a plain horizontal row): three labelled buttons
+        // are wider than the panel and must wrap instead of pushing
+        // the panel wider / running off its right edge.
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
                     egui::Button::new(RichText::new("← Back to list").strong())
@@ -3657,7 +3674,13 @@ impl FileMapApp {
             }
         });
         ui.separator();
-        ui.heading(&snap.name);
+        // Truncated (full name on hover + in the Path line below): a
+        // long unbreakable filename must not widen the panel.
+        ui.add(
+            egui::Label::new(RichText::new(&snap.name).strong().size(22.0))
+                .wrap_mode(egui::TextWrapMode::Truncate),
+        )
+        .on_hover_text(&snap.name);
         let kind_label = match snap.kind {
             Kind::Dir => "Folder",
             Kind::File => "File",
@@ -3708,9 +3731,20 @@ impl FileMapApp {
                 self.set_status("Path copied to clipboard.");
             }
         });
-        ui.label(RichText::new(snap.path.display().to_string()).monospace());
+        // Truncated with hover for the full text: paths are one long
+        // unbreakable word and were the widest widget in the panel —
+        // they single-handedly ballooned the panel width. The copy
+        // button above still copies the exact path.
+        let path_text = snap.path.display().to_string();
+        ui.add(
+            egui::Label::new(RichText::new(&path_text).monospace())
+                .wrap_mode(egui::TextWrapMode::Truncate),
+        )
+        .on_hover_text(&path_text);
         if let Some(target) = &snap.link_target {
-            ui.label(format!("→ {}", target.display()));
+            let target_text = format!("→ {}", target.display());
+            ui.add(egui::Label::new(&target_text).wrap_mode(egui::TextWrapMode::Truncate))
+                .on_hover_text(&target_text);
             if ui.button("Open target").clicked() {
                 let t = if target.is_absolute() {
                     target.clone()
@@ -3725,48 +3759,44 @@ impl FileMapApp {
         }
         ui.separator();
         let sz = snap.snap_size(self.settings.use_allocated);
-        egui::Grid::new("inspector_grid")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Size");
-                ui.label(format!("{} ({} bytes)", human_size(sz), sz))
-                    .on_hover_text("Apparent or on-disk, per toolbar toggle");
-                ui.label("Apparent");
-                ui.label(format!("{} bytes", snap.size));
-                ui.label("On-disk");
-                ui.label(format!("{} bytes", snap.allocated));
-                ui.label("% of scan root");
-                ui.label(self.pct(sz));
-                if snap.kind == Kind::Dir {
-                    ui.label("Contents (recursive)");
-                    ui.label(format!(
-                        "{} files · {} folders",
-                        snap.subtree_files,
-                        snap.subtree_dirs.saturating_sub(1)
-                    ));
-                }
-                if let Some(m) = snap.mtime {
-                    ui.label("Modified (UTC)");
-                    ui.label(fmt_time(m));
-                }
-                if let Some(b) = snap.btime {
-                    ui.label("Created (UTC)");
-                    ui.label(fmt_time(b));
-                }
-                ui.label("Owner uid:gid");
-                let me = current_uid();
-                let you = if snap.uid == me { " (you)" } else { "" };
-                ui.label(format!("{}:{}{}", snap.uid, snap.gid, you));
-                ui.label("Hidden");
-                ui.label(if snap.hidden_name {
-                    "dotfile name"
-                } else if snap.hidden_flag {
-                    "chflags hidden"
-                } else {
-                    "no"
-                });
-                ui.end_row();
-            });
+        // Plain wrapping label rows, NOT an egui Grid: Grid column
+        // widths only ever grow from the previous frame's widths
+        // (its first-frame sizing pass records unwrapped cell
+        // widths), so a 2-column grid in this narrow panel ratcheted
+        // wider every frame and ballooned the panel — measured
+        // 1434px of allocated width in a 320px column. Label rows in
+        // the vertical layout wrap at the panel width by construction.
+        ui.label(format!("Size: {} ({} bytes)", human_size(sz), sz))
+            .on_hover_text("Apparent or on-disk, per toolbar toggle");
+        ui.label(format!("Apparent: {} bytes", snap.size));
+        ui.label(format!("On-disk: {} bytes", snap.allocated));
+        ui.label(format!("% of scan root: {}", self.pct(sz)));
+        if snap.kind == Kind::Dir {
+            ui.label(format!(
+                "Contents (recursive): {} files · {} folders",
+                snap.subtree_files,
+                snap.subtree_dirs.saturating_sub(1)
+            ));
+        }
+        if let Some(m) = snap.mtime {
+            ui.label(format!("Modified (UTC): {}", fmt_time(m)));
+        }
+        if let Some(b) = snap.btime {
+            ui.label(format!("Created (UTC): {}", fmt_time(b)));
+        }
+        let me = current_uid();
+        let you = if snap.uid == me { " (you)" } else { "" };
+        ui.label(format!("Owner uid:gid: {}{}{}", snap.uid, snap.gid, you));
+        ui.label(format!(
+            "Hidden: {}",
+            if snap.hidden_name {
+                "dotfile name"
+            } else if snap.hidden_flag {
+                "chflags hidden"
+            } else {
+                "no"
+            }
+        ));
         ui.separator();
         // Permissions editor. Unix modes don't exist on Windows — there,
         // ACLs are managed via Explorer Properties → Security, so don't
@@ -3795,7 +3825,7 @@ impl FileMapApp {
                 }
             });
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Apply permissions").clicked() {
                 self.do_chmod(&snap.path.clone(), snap.mode);
             }
@@ -3819,7 +3849,7 @@ impl FileMapApp {
         ui.separator();
         // Actions.
         ui.label(RichText::new("Actions").strong());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Open").clicked() {
                 self.do_open(&snap.path.clone());
             }
@@ -3833,7 +3863,7 @@ impl FileMapApp {
                 self.drill_into(snap.path.clone());
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Rename… (F2)").clicked() {
                 self.renaming = !self.renaming;
             }
@@ -3842,7 +3872,7 @@ impl FileMapApp {
             }
         });
         if self.renaming {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let resp = ui.add(
                     TextEdit::singleline(&mut self.rename_draft).desired_width(220.0),
                 );
@@ -3856,7 +3886,7 @@ impl FileMapApp {
                 }
             });
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Copy to folder…").clicked() {
                 if let Some(d) = rfd::FileDialog::new().pick_folder() {
                     self.do_copy_to(&snap.path.clone(), &d);
@@ -3868,7 +3898,7 @@ impl FileMapApp {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(egui::Button::new("Move to Trash…").fill(Color32::from_rgb(120, 80, 40)))
                 .clicked()
@@ -4581,5 +4611,131 @@ fn current_uid() -> u32 {
     #[cfg(not(unix))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for the reported "clicked a group, detail view
+    /// overlaps everything" bug: showing the Inspector for a selected
+    /// folder with a long path must not widen the right panel beyond
+    /// its cap (egui persists the panel size from its content rect, so
+    /// an overflowing widget — long unwrapped path, grid, unwrapped
+    /// button row — used to balloon the panel frame-by-frame and
+    /// squeeze the treemap/CentralPanel into a narrow strip, with
+    /// Inspector buttons/text covered or clipped).
+    #[test]
+    fn inspector_panel_stays_capped_with_detail_shown() {
+        // Isolate settings file I/O from the real ~/.filemap.
+        let home = std::env::temp_dir().join("filemap-inspector-layout-home");
+        let _ = std::fs::create_dir_all(&home);
+        std::env::set_var("HOME", &home);
+
+        let deep = PathBuf::from(
+            "/Users/mackbook/pinokio/api/wan2gp.git/app/ComfyUI-Shared/models/diffusion_models/outputs",
+        );
+        let node = Node {
+            name: "outputs".into(),
+            path: deep.clone(),
+            kind: Kind::Dir,
+            size: 19_648_620_483,
+            allocated: 19_717_386_240,
+            mode: 0o40755,
+            uid: 501,
+            gid: 20,
+            mtime: Some(std::time::UNIX_EPOCH),
+            btime: None,
+            link_target: None,
+            hidden_name: false,
+            hidden_flag: false,
+            subtree_files: 1234,
+            subtree_dirs: 56,
+            children: Vec::new(),
+        };
+        let snap_node = node.clone();
+        let root = Node {
+            name: "mackbook".into(),
+            path: PathBuf::from("/Users/mackbook"),
+            kind: Kind::Dir,
+            size: node.size,
+            allocated: node.allocated,
+            mode: 0o40755,
+            uid: 501,
+            gid: 20,
+            mtime: None,
+            btime: None,
+            link_target: None,
+            hidden_name: false,
+            hidden_flag: false,
+            subtree_files: 1235,
+            subtree_dirs: 57,
+            children: vec![node],
+        };
+        let mut app = FileMapApp::new(home.clone(), false);
+        app.result = Some(ScanResult {
+            root,
+            stats: filemap::model::Stats::default(),
+            errors: Vec::new(),
+            error_count: 0,
+            duration: std::time::Duration::from_secs(1),
+            partial: true,
+        });
+        app.focus = PathBuf::from("/Users/mackbook");
+        app.select(deep);
+
+        let ctx = egui::Context::default();
+        let mut panel_width = 0.0f32;
+        for _ in 0..5 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let panel_id = ui.scope_id().with("inspector");
+                app.show_inspector(ui);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("center");
+                });
+                if let Some(state) = egui::PanelState::load(ui.ctx(), panel_id) {
+                    panel_width = state.size().x;
+                }
+            });
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            panel_width > 0.0,
+            "inspector PanelState was never stored (test harness id mismatch)"
+        );
+        assert!(
+            panel_width <= 520.0,
+            "inspector panel ballooned to {panel_width:.0}px wide (> 520 cap), \
+             squeezing/covering the central treemap view"
+        );
+
+        // The detail content itself must fit inside a 320px column
+        // (340px panel minus frame margins), not merely be clamped
+        // by the panel cap — otherwise controls would still be
+        // clipped at the panel's right edge.
+        let snap = Snapshot::from_node(&snap_node);
+        let ctx2 = egui::Context::default();
+        let mut content_width = 0.0f32;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 900.0))),
+                ..Default::default()
+            };
+            let output = ctx2.run_ui(input, |ui| {
+                app.show_inspector_item(ui, &snap);
+                content_width = ui.min_rect().width();
+            });
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            content_width <= 322.0,
+            "inspector detail content allocated {content_width:.0}px wide \
+             in a 320px column (buttons/info would overflow and be covered)"
+        );
     }
 }
