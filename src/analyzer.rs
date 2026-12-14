@@ -47,7 +47,7 @@ pub struct AnalyzerFile {
 
 /// Why a candidate is flagged — the CleanUp view's filter chips
 /// (Caches / Duplicates / Installers / Old & unused / …) group by this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CleanupKind {
     Cache,
     Duplicate,

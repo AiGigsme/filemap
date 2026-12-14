@@ -3117,6 +3117,17 @@ impl FileMapApp {
         Self::actionable_paths_where(candidates, |c| self.cleanup_passes_filters(c))
     }
 
+    /// Remove a whole group's paths from the multi-selection.
+    /// HashSet-backed: `Vec::contains` per retained item was
+    /// O(selected × group) — 3,208² path compares on a chip click.
+    fn deselect_paths(&mut self, grp: &[PathBuf]) {
+        if grp.is_empty() {
+            return;
+        }
+        let set: HashSet<PathBuf> = grp.iter().cloned().collect();
+        self.cleanup_selected.retain(|p| !set.contains(p));
+    }
+
     fn show_analyzer(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("CleanUp").strong());
@@ -3151,7 +3162,12 @@ impl FileMapApp {
         ui.small(
             "Rules: system paths, files inside .app bundles, toolchain/Python-package dirs, and files open right now (checked with lsof) are protected. Caches, identical duplicates, installers for apps already installed, and stale logs are safe to trash. Large untouched files are archive candidates (zip + trash original). Everything shows its reasons — when in doubt, Inspect first.",
         );
-        let Some(analysis) = self.analyzer.clone() else {
+        // Take (not clone) the analysis for this frame: a whole-home
+        // analysis has ~265k candidates, and cloning it every frame
+        // (~1M string allocations) plus quadratic selection scans
+        // beachballed the UI after selecting the Duplicates group
+        // (3,208 selected). Restored before Act handling at the end.
+        let Some(analysis) = self.analyzer.take() else {
             if self.analyzer_running {
                 // Running but no result yet: say so honestly. (This
                 // used to print "Not run yet" during the run, which
@@ -3204,12 +3220,45 @@ impl FileMapApp {
             };
             ui.label(RichText::new(fb).strong().color(color));
         }
-        let count = |v: Verdict| analysis.candidates.iter().filter(|c| c.verdict == v).count();
+        // One pass over the candidates for every summary number the
+        // header/chips need (verdict counts, per-kind totals, Archive
+        // and .zip group totals). Previously this was ~13 separate
+        // filter/collect passes over up to ~265k candidates per frame.
+        let mut n_delete = 0usize;
+        let mut n_archive = 0usize;
+        let mut n_caution = 0usize;
+        let mut archive_bytes: u64 = 0;
+        let mut zip_n = 0usize;
+        let mut zip_bytes: u64 = 0;
+        let mut kind_totals: std::collections::BTreeMap<CleanupKind, (usize, u64)> =
+            std::collections::BTreeMap::new();
+        for c in &analysis.candidates {
+            match c.verdict {
+                Verdict::Delete => n_delete += 1,
+                Verdict::Archive => {
+                    n_archive += 1;
+                    archive_bytes = archive_bytes.saturating_add(c.size);
+                }
+                Verdict::Caution => n_caution += 1,
+                Verdict::Keep => {}
+            }
+            let e = kind_totals.entry(c.kind).or_default();
+            e.0 += 1;
+            e.1 = e.1.saturating_add(c.size);
+            if Self::is_zip_path(&c.path) {
+                zip_n += 1;
+                zip_bytes = zip_bytes.saturating_add(c.size);
+            }
+        }
+        let kind_summary: Vec<(CleanupKind, usize, u64)> = CleanupKind::all()
+            .iter()
+            .filter_map(|k| kind_totals.get(k).map(|(n, b)| (*k, *n, *b)))
+            .collect();
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!(
                     "🟢 Safe to delete: {} files · {} reclaimable",
-                    count(Verdict::Delete),
+                    n_delete,
                     human_size(analysis.delete_bytes)
                 ))
                 .color(Color32::from_rgb(110, 210, 140)),
@@ -3217,49 +3266,24 @@ impl FileMapApp {
             ui.label(
                 RichText::new(format!(
                     "🔵 Safe to archive: {} files · {} in zips (originals to Trash)",
-                    count(Verdict::Archive),
+                    n_archive,
                     human_size(analysis.archive_bytes)
                 ))
                 .color(Color32::from_rgb(120, 180, 240)),
             );
             ui.label(format!(
                 "🟡 Caution: {} · 🛡 Kept/protected: {} files ({})",
-                count(Verdict::Caution),
+                n_caution,
                 analysis.kept_count,
                 human_size(analysis.kept_bytes)
             ));
         });
-        // Kind group chips: click a chip to show only that group AND select
-        // all of it for the bulk buttons below; click it again to deselect
-        // the group. ("All" selects every actionable item.)
-        let kind_summary: Vec<(CleanupKind, usize, u64)> = CleanupKind::all()
-            .iter()
-            .filter_map(|k| {
-                let items: Vec<&Candidate> =
-                    analysis.candidates.iter().filter(|c| c.kind == *k).collect();
-                if items.is_empty() {
-                    None
-                } else {
-                    Some((*k, items.len(), items.iter().map(|c| c.size).sum()))
-                }
-            })
-            .collect();
-        // Special groups alongside the kind chips, same click-to-select
-        // behavior: every 🔵 Safe-to-archive item (the ones the Archive
-        // action zips away), and every `.zip` file (by extension).
-        let archive_group: Vec<&Candidate> = analysis
-            .candidates
-            .iter()
-            .filter(|c| c.verdict == Verdict::Archive)
-            .collect();
-        let archive_bytes: u64 = archive_group.iter().map(|c| c.size).sum();
-        let zip_group: Vec<&Candidate> = analysis
-            .candidates
-            .iter()
-            .filter(|c| Self::is_zip_path(&c.path))
-            .collect();
-        let zip_bytes: u64 = zip_group.iter().map(|c| c.size).sum();
-        if !kind_summary.is_empty() || !archive_group.is_empty() || !zip_group.is_empty() {
+        // Kind group chips (kind_summary from the single pass above):
+        // click a chip to show only that group AND select all of it
+        // for the bulk buttons below; click it again to deselect the
+        // group. ("All" selects every actionable item.) The special
+        // Archive/.zip chips below use archive_n/zip_n from the same pass.
+        if !kind_summary.is_empty() || n_archive > 0 || zip_n > 0 {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Show:").strong());
                 let all_active = self.cleanup_kind_filter.is_none()
@@ -3310,7 +3334,7 @@ impl FileMapApp {
                                 &analysis.candidates,
                                 Some(*k),
                             );
-                            self.cleanup_selected.retain(|p| !grp.contains(p));
+                            self.deselect_paths(&grp);
                             self.status = format!(
                                 "Deselected {} group ({} items removed from selection).",
                                 k.label(),
@@ -3335,11 +3359,11 @@ impl FileMapApp {
                 // 🔵 Archive chip: show only Safe-to-archive items and
                 // select them all — then 🗑 Delete All Selected trashes
                 // them, 📦 Archive+Trash All Selected zips each first.
-                if !archive_group.is_empty() {
+                if n_archive > 0 {
                     let active = self.cleanup_archive_only;
                     let btn = egui::Button::new(format!(
                         "🔵 Archive (zip) · {} · {}",
-                        archive_group.len(),
+                        n_archive,
                         human_size(archive_bytes)
                     ))
                     .selected(active);
@@ -3357,7 +3381,7 @@ impl FileMapApp {
                                 &analysis.candidates,
                                 Verdict::Archive,
                             );
-                            self.cleanup_selected.retain(|p| !grp.contains(p));
+                            self.deselect_paths(&grp);
                             self.status = format!(
                                 "Deselected Archive (zip) group ({} items removed from selection).",
                                 grp.len()
@@ -3379,11 +3403,11 @@ impl FileMapApp {
                 }
                 // 🗜 .zip chip: show only .zip files and select them all
                 // (protected Keep zips are shown but never selected).
-                if !zip_group.is_empty() {
+                if zip_n > 0 {
                     let active = self.cleanup_zip_only;
                     let btn = egui::Button::new(format!(
                         "🗜 .zip files · {} · {}",
-                        zip_group.len(),
+                        zip_n,
                         human_size(zip_bytes)
                     ))
                     .selected(active);
@@ -3398,7 +3422,7 @@ impl FileMapApp {
                         if active {
                             self.cleanup_zip_only = false;
                             let grp = Self::actionable_paths_for_zip(&analysis.candidates);
-                            self.cleanup_selected.retain(|p| !grp.contains(p));
+                            self.deselect_paths(&grp);
                             self.status = format!(
                                 "Deselected .zip files group ({} items removed from selection).",
                                 grp.len()
@@ -3418,6 +3442,12 @@ impl FileMapApp {
                 }
             });
         }
+
+        // HashSet view of the selection for this frame: membership
+        // checks below (Select-All state, bulk payload, every row's
+        // checkbox) must be O(1), not linear scans of a selection
+        // that can hold thousands of paths (the Duplicates beachball).
+        let selected_set: HashSet<PathBuf> = self.cleanup_selected.iter().cloned().collect();
 
         // Multi-select controls for CleanUp batch operations.
         ui.horizontal_wrapped(|ui| {
@@ -3444,7 +3474,7 @@ impl FileMapApp {
                 let selectable =
                     self.actionable_paths_for_current_filters(&analysis.candidates);
                 let all_sel = !selectable.is_empty()
-                    && selectable.iter().all(|p| self.cleanup_selected.contains(p));
+                    && selectable.iter().all(|p| selected_set.contains(p));
                 if ui
                     .button(if all_sel { "Deselect All" } else { "Select All" })
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -3465,7 +3495,7 @@ impl FileMapApp {
                     .iter()
                     .filter(|c| c.verdict != Verdict::Keep)
                     .map(|c| c.path.clone())
-                    .filter(|p| self.cleanup_selected.contains(p))
+                    .filter(|p| selected_set.contains(p))
                     .collect();
                 let n_selected = actionable_selected.len();
                 if !actionable_selected.is_empty()
@@ -3575,7 +3605,7 @@ impl FileMapApp {
                     }
                     for c in group.iter().take(shown) {
                         let is_multisel = self.cleanup_multi_select
-                            && self.cleanup_selected.contains(&c.path);
+                            && selected_set.contains(&c.path);
                         let is_sel = if self.cleanup_multi_select {
                             is_multisel
                         } else {
@@ -3647,6 +3677,9 @@ impl FileMapApp {
                     ui.label("Nothing matched — lower the min size, or this scan is tidy.");
                 }
             });
+        // Restore the taken analysis before handling row actions
+        // (select/trash/etc. operate on self.analyzer).
+        self.analyzer = Some(analysis);
         match act {
             Some(Act::Inspect(p)) => self.select(p),
             Some(Act::Open(p)) => self.do_open(&p),
@@ -5172,6 +5205,69 @@ mod tests {
                 "CleanUp view is missing {needle:?}; drawn text was: {joined:.600}"
             );
         }
+    }
+
+    /// Regression test for the Duplicates beachball: rendering the
+    /// CleanUp view with a large duplicate group selected must stay
+    /// interactive. Pre-fix, every frame cloned the whole analysis
+    /// (~265k candidates on the user's home scan) and scanned the
+    /// selection Vec per candidate — 20k × 20k path compares here.
+    #[test]
+    fn cleanup_view_with_many_duplicates_selected_stays_responsive() {
+        let home = std::env::temp_dir().join("filemap-inspector-layout-home");
+        let _ = std::fs::create_dir_all(&home);
+        std::env::set_var("HOME", &home);
+
+        let paths: Vec<PathBuf> = (0..20_000)
+            .map(|i| PathBuf::from(format!("/x/dup/copy{i}.bin")))
+            .collect();
+        let candidates: Vec<Candidate> = paths
+            .iter()
+            .map(|p| Candidate {
+                path: p.clone(),
+                name: p.file_name().unwrap().to_string_lossy().into_owned(),
+                size: 10,
+                allocated: 10,
+                age_days: None,
+                verdict: Verdict::Delete,
+                kind: CleanupKind::Duplicate,
+                reasons: vec!["identical duplicate".into()],
+                duplicate_of: Some(PathBuf::from("/x/dup/keeper.bin")),
+            })
+            .collect();
+        let mut app = FileMapApp::new(home, false);
+        app.analyzer = Some(Analysis {
+            candidates,
+            kept_count: 0,
+            kept_bytes: 0,
+            delete_bytes: 200_000,
+            archive_bytes: 0,
+        });
+        app.cleanup_kind_filter = Some(CleanupKind::Duplicate);
+        app.cleanup_multi_select = true;
+        app.cleanup_selected = paths;
+
+        let ctx = egui::Context::default();
+        let frame = |ctx: &egui::Context, app: &mut FileMapApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                app.show_analyzer(ui);
+            });
+            output.drop_without_applying_deltas();
+        };
+        frame(&ctx, &mut app); // warm-up (fonts, first layout)
+        let t = std::time::Instant::now();
+        for _ in 0..3 {
+            frame(&ctx, &mut app);
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(3),
+            "3 CleanUp frames with 20k duplicates selected took {:?} (beachball regression)",
+            t.elapsed()
+        );
     }
 
     #[test]
