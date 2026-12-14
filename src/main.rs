@@ -3073,14 +3073,16 @@ impl FileMapApp {
 
         // Multi-select controls for CleanUp batch operations.
         ui.horizontal(|ui| {
-            let multi_txt = if self.cleanup_multi_select {
-                " Done"
+            let toggle_label = if self.cleanup_multi_select {
+                "Done"
             } else {
-                " Multi"
+                "Multi Select"
             };
-            if ui.button(format!("{} {}", multi_txt, "Select")).on_hover_text(
-                "Toggle multi-select mode for batch selection",
-            ).clicked() {
+            if ui
+                .add(egui::Button::new(toggle_label).selected(self.cleanup_multi_select))
+                .on_hover_text("Toggle multi-select mode for batch selection")
+                .clicked()
+            {
                 self.cleanup_multi_select = !self.cleanup_multi_select;
                 if !self.cleanup_multi_select {
                     self.cleanup_selected.clear();
@@ -3115,11 +3117,21 @@ impl FileMapApp {
                         self.cleanup_selected = selectable;
                     }
                 }
-                if !self.cleanup_selected.is_empty()
+                // Destructive payload: actionable selections only — a
+                // protected (Keep) path can never ride along, however it
+                // got into the selection.
+                let actionable_selected: Vec<PathBuf> = analysis
+                    .candidates
+                    .iter()
+                    .filter(|c| c.verdict != Verdict::Keep)
+                    .map(|c| c.path.clone())
+                    .filter(|p| self.cleanup_selected.contains(p))
+                    .collect();
+                if !actionable_selected.is_empty()
                     && ui
                         .button(format!(
                             "🗑 Delete All Selected ({})",
-                            self.cleanup_selected.len()
+                            actionable_selected.len()
                         ))
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Move every selected item to the Trash (confirms once, lists all paths)")
@@ -3129,7 +3141,7 @@ impl FileMapApp {
                     // Selection is kept until the op actually runs so a
                     // Cancel leaves it intact; removed paths are pruned
                     // from the list by after_removed as each is trashed.
-                    self.confirm = Some(Confirm::TrashMany(self.cleanup_selected.clone()));
+                    self.confirm = Some(Confirm::TrashMany(actionable_selected));
                 }
             }
         });
@@ -3201,7 +3213,11 @@ impl FileMapApp {
                                 if self.cleanup_multi_select {
                                     if is_multisel {
                                         self.cleanup_selected.retain(|p| *p != c.path);
-                                    } else {
+                                    } else if c.verdict != Verdict::Keep {
+                                        // Protected (Keep) rows are not
+                                        // selectable in multi mode — matches
+                                        // "Select All" and the hidden per-row
+                                        // Trash button for kept items.
                                         self.cleanup_selected.push(c.path.clone());
                                     }
                                     // Redraw with updated selection
