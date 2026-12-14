@@ -305,6 +305,9 @@ struct FileMapApp {
     /// Analyzer verdict for the current inspector selection (computed
     /// on selection change; a full-scan Analyzer result wins if present).
     inspector_verdict: Option<Candidate>,
+    /// Last Analyzer/file action outcome, shown as a banner in the
+    /// Analyzer view so actions visibly take effect.
+    analyzer_feedback: Option<String>,
 }
 
 fn home_path() -> PathBuf {
@@ -399,6 +402,7 @@ impl FileMapApp {
             update_candidate: None,
             checked: HashSet::new(),
             inspector_verdict: None,
+            analyzer_feedback: None,
         };
         if auto_scan {
             app.start_scan();
@@ -494,6 +498,7 @@ impl FileMapApp {
                     self.focus = r.root.path.clone();
                     self.selected = None;
                     self.checked.clear();
+                    self.analyzer_feedback = None;
                     self.perm_for = None;
                     self.result = Some(r);
                     self.generation += 1;
@@ -629,6 +634,11 @@ impl FileMapApp {
         }
         // Prune bulk checks at/under the removed path.
         self.checked.retain(|p| !p.starts_with(path));
+        // Prune the Analyzer list too, so acted-on items disappear
+        // immediately instead of looking like nothing happened.
+        if let Some(a) = &mut self.analyzer {
+            a.remove_under(path);
+        }
         self.refresh_stats();
     }
 
@@ -658,7 +668,8 @@ impl FileMapApp {
     fn do_trash(&mut self, path: PathBuf) {
         match trash_path_default(&path) {
             Ok(dest) => {
-                let msg = format!("Moved to Trash: {} → {}", path.display(), dest.display());
+                let msg = format!("✓ Moved to Trash: {} → {}", path.display(), dest.display());
+                self.analyzer_feedback = Some(msg.clone());
                 self.after_removed(&path);
                 self.set_status(msg);
             }
@@ -668,7 +679,8 @@ impl FileMapApp {
     fn do_permanent(&mut self, path: PathBuf) {
         match delete_permanent(&path) {
             Ok(()) => {
-                let msg = format!("Deleted permanently: {}", path.display());
+                let msg = format!("✓ Deleted permanently: {}", path.display());
+                self.analyzer_feedback = Some(msg.clone());
                 self.after_removed(&path);
                 self.set_status(msg);
             }
@@ -873,6 +885,7 @@ impl FileMapApp {
         if self.analyzer_running {
             return;
         }
+        self.analyzer_feedback = None;
         let Some(r) = &self.result else {
             self.set_error("Scan something first, then run the analyzer.");
             return;
@@ -929,9 +942,10 @@ impl FileMapApp {
             Ok(zip) => match trash_path_default(&path) {
                 Ok(_trashed) => {
                     let msg = format!(
-                        "Archived to {} and moved the original to Trash (restore the original from Trash if needed).",
+                        "✓ Archived to {} and moved the original to Trash (restore the original from Trash if needed).",
                         zip.display()
                     );
+                    self.analyzer_feedback = Some(msg.clone());
                     self.after_removed(&path);
                     self.set_status(msg);
                 }
@@ -957,14 +971,16 @@ impl FileMapApp {
                 Err(e) => errs.push(format!("{}: {e}", p.display())),
             }
         }
-        if errs.is_empty() {
-            self.set_status(format!("Moved {ok} item(s) to Trash."));
+        let msg = if errs.is_empty() {
+            format!("✓ Moved {ok} item(s) to Trash.")
         } else {
-            self.set_error(format!(
-                "Moved {ok} to Trash; {} failed: {}",
-                errs.len(),
-                errs.join("; ")
-            ));
+            format!("Moved {ok} to Trash; {} failed: {}", errs.len(), errs.join("; "))
+        };
+        self.analyzer_feedback = Some(msg.clone());
+        if errs.is_empty() {
+            self.set_status(msg);
+        } else {
+            self.set_error(msg);
         }
     }
 
@@ -981,14 +997,16 @@ impl FileMapApp {
                 Err(e) => errs.push(format!("{}: {e}", p.display())),
             }
         }
-        if errs.is_empty() {
-            self.set_status(format!("Permanently deleted {ok} item(s)."));
+        let msg = if errs.is_empty() {
+            format!("✓ Permanently deleted {ok} item(s).")
         } else {
-            self.set_error(format!(
-                "Deleted {ok}; {} failed: {}",
-                errs.len(),
-                errs.join("; ")
-            ));
+            format!("Deleted {ok}; {} failed: {}", errs.len(), errs.join("; "))
+        };
+        self.analyzer_feedback = Some(msg.clone());
+        if errs.is_empty() {
+            self.set_status(msg);
+        } else {
+            self.set_error(msg);
         }
     }
 
@@ -1024,14 +1042,18 @@ impl FileMapApp {
                 Err(e) => errs.push(format!("{}: {e}", p.display())),
             }
         }
-        let mut msg = format!("Archived {ok} file(s) (zip + original to Trash)");
+        let mut msg = format!("✓ Archived {ok} file(s) (zip + original to Trash)");
         if skipped_dirs > 0 {
             msg.push_str(&format!("; skipped {skipped_dirs} folder(s) — archive folders manually"));
         }
+        if !errs.is_empty() {
+            msg.push_str(&format!("; {} failed: {}", errs.len(), errs.join("; ")));
+        }
+        self.analyzer_feedback = Some(msg.clone());
         if errs.is_empty() {
             self.set_status(msg);
         } else {
-            self.set_error(format!("{msg}; {} failed: {}", errs.len(), errs.join("; ")));
+            self.set_error(msg);
         }
     }
 
@@ -2533,6 +2555,14 @@ impl FileMapApp {
                 RichText::new("⚠ The scan changed since this analysis — re-run for current results.")
                     .color(Color32::from_rgb(230, 180, 110)),
             );
+        }
+        if let Some(fb) = &self.analyzer_feedback {
+            let color = if fb.starts_with('✓') {
+                Color32::from_rgb(110, 210, 140)
+            } else {
+                Color32::from_rgb(230, 150, 110)
+            };
+            ui.label(RichText::new(fb).strong().color(color));
         }
         let count = |v: Verdict| analysis.candidates.iter().filter(|c| c.verdict == v).count();
         ui.horizontal(|ui| {

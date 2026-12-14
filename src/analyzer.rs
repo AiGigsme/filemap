@@ -67,6 +67,34 @@ pub struct Analysis {
     pub archive_bytes: u64,
 }
 
+impl Analysis {
+    /// Drop candidates at/under `removed` (after a trash/delete/archive
+    /// action) and recompute totals, so the Analyzer list reflects the
+    /// action immediately instead of showing stale entries.
+    pub fn remove_under(&mut self, removed: &Path) {
+        self.candidates.retain(|c| !c.path.starts_with(removed));
+        self.delete_bytes = 0;
+        self.archive_bytes = 0;
+        self.kept_count = 0;
+        self.kept_bytes = 0;
+        for c in &self.candidates {
+            match c.verdict {
+                Verdict::Keep => {
+                    self.kept_count += 1;
+                    self.kept_bytes = self.kept_bytes.saturating_add(c.size);
+                }
+                Verdict::Delete => {
+                    self.delete_bytes = self.delete_bytes.saturating_add(c.size)
+                }
+                Verdict::Archive => {
+                    self.archive_bytes = self.archive_bytes.saturating_add(c.size)
+                }
+                Verdict::Caution => {}
+            }
+        }
+    }
+}
+
 pub struct AnalyzerOpts {
     /// Ignore files smaller than this (apparent bytes), except caches.
     pub min_size: u64,
@@ -605,6 +633,26 @@ mod tests {
         ] {
             assert!(protected_reason(Path::new(p)).is_some(), "not protected: {p}");
         }
+    }
+
+    #[test]
+    fn remove_under_prunes_and_recomputes() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let files = vec![
+            file(&r.join("__pycache__/a.pyc"), b"1234567890", 1),
+            file(&r.join("old/b.mp4"), b"1234567890", 800),
+        ];
+        let mut a = analyze_files(&files, &opts(0), &|_| Vec::new());
+        assert_eq!(a.delete_bytes, 10);
+        a.remove_under(&r.join("__pycache__/a.pyc"));
+        assert_eq!(a.delete_bytes, 0);
+        assert!(find(&a, "a.pyc").is_none());
+        assert_eq!(a.archive_bytes, 10);
+        // Removing a parent dir prunes everything beneath it.
+        a.remove_under(&r.join("old"));
+        assert!(a.candidates.is_empty());
+        assert_eq!(a.archive_bytes, 0);
     }
 
     #[test]
