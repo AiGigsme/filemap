@@ -163,6 +163,20 @@ enum ScanMsg {
     Done(Result<ScanResult, String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileOpKind {
+    Trash,
+    Permanent,
+    Archive,
+}
+
+enum FileOpMsg {
+    Progress(String),
+    DoneOne(PathBuf, String),
+    FailedOne(PathBuf, String),
+    Finished { summary: String, failed: usize },
+}
+
 enum OllamaMsg {
     Tags(Result<(Vec<ModelInfo>, String), String>),
     Chat(Result<String, String>),
@@ -316,6 +330,10 @@ struct FileMapApp {
     /// Welcome-screen "Clean Up Disk" was clicked: when the scan it
     /// started completes, open CleanUp and run it automatically.
     pending_cleanup: bool,
+    fileop_rx: Option<std::sync::mpsc::Receiver<FileOpMsg>>,
+    fileop_status: Option<String>,
+    fileop_total: usize,
+    fileop_done: usize,
 }
 
 fn home_path() -> PathBuf {
@@ -412,6 +430,10 @@ impl FileMapApp {
             inspector_verdict: None,
             analyzer_feedback: None,
             pending_cleanup: false,
+            fileop_rx: None,
+            fileop_status: None,
+            fileop_total: 0,
+            fileop_done: 0,
         };
         if auto_scan {
             app.start_scan();
@@ -681,26 +703,10 @@ impl FileMapApp {
         }
     }
     fn do_trash(&mut self, path: PathBuf) {
-        match trash_path_default(&path) {
-            Ok(dest) => {
-                let msg = format!("✓ Moved to Trash: {} → {}", path.display(), dest.display());
-                self.analyzer_feedback = Some(msg.clone());
-                self.after_removed(&path);
-                self.set_status(msg);
-            }
-            Err(e) => self.set_error(e),
-        }
+        self.start_file_ops(vec![path], FileOpKind::Trash, 0);
     }
     fn do_permanent(&mut self, path: PathBuf) {
-        match delete_permanent(&path) {
-            Ok(()) => {
-                let msg = format!("✓ Deleted permanently: {}", path.display());
-                self.analyzer_feedback = Some(msg.clone());
-                self.after_removed(&path);
-                self.set_status(msg);
-            }
-            Err(e) => self.set_error(e),
-        }
+        self.start_file_ops(vec![path], FileOpKind::Permanent, 0);
     }
     fn do_duplicate(&mut self, path: &Path) {
         match duplicate_path(path) {
@@ -952,123 +958,165 @@ impl FileMapApp {
         }
     }
     fn do_archive_trash(&mut self, path: PathBuf) {
-        let dir = PathBuf::from(self.archive_dir.trim());
-        match archive_to_zip(&path, &dir) {
-            Ok(zip) => match trash_path_default(&path) {
-                Ok(_trashed) => {
-                    let msg = format!(
-                        "✓ Archived to {} and moved the original to Trash (restore the original from Trash if needed).",
-                        zip.display()
-                    );
-                    self.analyzer_feedback = Some(msg.clone());
-                    self.after_removed(&path);
-                    self.set_status(msg);
-                }
-                Err(e) => self.set_error(format!(
-                    "Archived to {} but moving the original to Trash failed: {e}",
-                    zip.display()
-                )),
-            },
-            Err(e) => self.set_error(e),
-        }
+        self.start_file_ops(vec![path], FileOpKind::Archive, 0);
     }
 
-    fn do_trash_many(&mut self, mut paths: Vec<PathBuf>) {
-        sort_for_removal(&mut paths);
-        let mut ok = 0usize;
-        let mut errs: Vec<String> = Vec::new();
-        for p in &paths {
-            match trash_path_default(p) {
-                Ok(_) => {
-                    ok += 1;
-                    self.after_removed(p);
-                }
-                Err(e) => errs.push(format!("{}: {e}", p.display())),
-            }
-        }
-        let msg = if errs.is_empty() {
-            format!("✓ Moved {ok} item(s) to Trash.")
-        } else {
-            format!("Moved {ok} to Trash; {} failed: {}", errs.len(), errs.join("; "))
-        };
-        self.analyzer_feedback = Some(msg.clone());
-        if errs.is_empty() {
-            self.set_status(msg);
-        } else {
-            self.set_error(msg);
-        }
+    fn do_trash_many(&mut self, paths: Vec<PathBuf>) {
+        self.start_file_ops(paths, FileOpKind::Trash, 0);
     }
 
-    fn do_permanent_many(&mut self, mut paths: Vec<PathBuf>) {
-        sort_for_removal(&mut paths);
-        let mut ok = 0usize;
-        let mut errs: Vec<String> = Vec::new();
-        for p in &paths {
-            match delete_permanent(p) {
-                Ok(()) => {
-                    ok += 1;
-                    self.after_removed(p);
-                }
-                Err(e) => errs.push(format!("{}: {e}", p.display())),
-            }
-        }
-        let msg = if errs.is_empty() {
-            format!("✓ Permanently deleted {ok} item(s).")
-        } else {
-            format!("Deleted {ok}; {} failed: {}", errs.len(), errs.join("; "))
-        };
-        self.analyzer_feedback = Some(msg.clone());
-        if errs.is_empty() {
-            self.set_status(msg);
-        } else {
-            self.set_error(msg);
-        }
+    fn do_permanent_many(&mut self, paths: Vec<PathBuf>) {
+        self.start_file_ops(paths, FileOpKind::Permanent, 0);
     }
 
-    fn do_archive_trash_many(&mut self, mut paths: Vec<PathBuf>) {
-        sort_for_removal(&mut paths);
-        let dir = PathBuf::from(self.archive_dir.trim());
-        let mut ok = 0usize;
+    fn do_archive_trash_many(&mut self, paths: Vec<PathBuf>) {
+        let mut files: Vec<PathBuf> = Vec::new();
         let mut skipped_dirs = 0usize;
-        let mut errs: Vec<String> = Vec::new();
-        for p in &paths {
+        for p in paths {
             let is_file = self
                 .result
                 .as_ref()
-                .and_then(|r| r.root.find(p))
+                .and_then(|r| r.root.find(&p))
                 .map(|n| n.kind == Kind::File)
                 .unwrap_or(false);
-            if !is_file {
+            if is_file {
+                files.push(p);
+            } else {
                 skipped_dirs += 1;
-                continue;
             }
-            match archive_to_zip(p, &dir) {
-                Ok(zip) => match trash_path_default(p) {
-                    Ok(_) => {
+        }
+        self.start_file_ops(files, FileOpKind::Archive, skipped_dirs);
+    }
+
+    /// Run trash/delete/archive jobs on a background thread, reporting
+    /// per-item progress so the UI stays responsive (zipping a 20 GB
+    /// model previously froze the window on the UI thread).
+    fn start_file_ops(
+        &mut self,
+        mut paths: Vec<PathBuf>,
+        kind: FileOpKind,
+        skipped_dirs: usize,
+    ) {
+        if self.fileop_rx.is_some() {
+            self.set_error("Another file operation is already in progress — wait for it to finish.");
+            return;
+        }
+        if paths.is_empty() {
+            self.set_status("Nothing to do.");
+            return;
+        }
+        sort_for_removal(&mut paths);
+        let archive_dir = PathBuf::from(self.archive_dir.trim());
+        let (tx, rx) = channel::<FileOpMsg>();
+        self.fileop_rx = Some(rx);
+        self.fileop_total = paths.len();
+        self.fileop_done = 0;
+        self.fileop_status = Some("Working — starting…".into());
+        std::thread::spawn(move || {
+            let (verb, done_label): (&str, &str) = match kind {
+                FileOpKind::Trash => ("Trashing", "Moved to Trash"),
+                FileOpKind::Permanent => ("Deleting", "Deleted permanently"),
+                FileOpKind::Archive => ("Archiving", "Archived"),
+            };
+            let total = paths.len();
+            let mut ok = 0usize;
+            let mut errs: Vec<String> = Vec::new();
+            for (idx, p) in paths.iter().enumerate() {
+                let _ = tx.send(FileOpMsg::Progress(format!(
+                    "Working — {verb} {}… ({}/{})",
+                    p.display(),
+                    idx + 1,
+                    total
+                )));
+                let res: Result<String, String> = match kind {
+                    FileOpKind::Trash => trash_path_default(p)
+                        .map(|dest| format!("Moved to Trash: {} → {}", p.display(), dest.display())),
+                    FileOpKind::Permanent => delete_permanent(p)
+                        .map(|()| format!("Deleted permanently: {}", p.display())),
+                    FileOpKind::Archive => match archive_to_zip(p, &archive_dir) {
+                        Ok(zip) => trash_path_default(p)
+                            .map(|_| {
+                                format!(
+                                    "Archived to {} and moved the original to Trash",
+                                    zip.display()
+                                )
+                            })
+                            .map_err(|e| {
+                                format!("archived to {} but trash failed: {e}", zip.display())
+                            }),
+                        Err(e) => Err(e),
+                    },
+                };
+                match res {
+                    Ok(detail) => {
                         ok += 1;
-                        self.after_removed(p);
+                        let _ = tx.send(FileOpMsg::DoneOne(p.clone(), detail));
                     }
-                    Err(e) => errs.push(format!(
-                        "{}: archived to {} but trash failed: {e}",
-                        p.display(),
-                        zip.display()
-                    )),
-                },
-                Err(e) => errs.push(format!("{}: {e}", p.display())),
+                    Err(e) => {
+                        let _ = tx.send(FileOpMsg::FailedOne(p.clone(), e.clone()));
+                        errs.push(format!("{}: {e}", p.display()));
+                    }
+                }
             }
-        }
-        let mut msg = format!("✓ Archived {ok} file(s) (zip + original to Trash)");
-        if skipped_dirs > 0 {
-            msg.push_str(&format!("; skipped {skipped_dirs} folder(s) — archive folders manually"));
-        }
-        if !errs.is_empty() {
-            msg.push_str(&format!("; {} failed: {}", errs.len(), errs.join("; ")));
-        }
-        self.analyzer_feedback = Some(msg.clone());
-        if errs.is_empty() {
-            self.set_status(msg);
-        } else {
-            self.set_error(msg);
+            let mut summary = if errs.is_empty() {
+                format!("✓ {done_label} {ok} item(s).")
+            } else {
+                format!("{done_label} {ok}; {} failed: {}", errs.len(), errs.join("; "))
+            };
+            if skipped_dirs > 0 {
+                summary.push_str(&format!(
+                    "; skipped {skipped_dirs} folder(s) — archive folders manually"
+                ));
+            }
+            let _ = tx.send(FileOpMsg::Finished {
+                summary,
+                failed: errs.len(),
+            });
+        });
+    }
+
+    fn poll_file_ops(&mut self, ctx: &egui::Context) {
+        // Drain first (scoped borrow), then apply — applying mutates self.
+        let msgs: Vec<FileOpMsg> = match &self.fileop_rx {
+            Some(rx) => {
+                let mut v = Vec::new();
+                loop {
+                    match rx.try_recv() {
+                        Ok(m) => v.push(m),
+                        Err(_) => break,
+                    }
+                }
+                v
+            }
+            None => return,
+        };
+        ctx.request_repaint();
+        for msg in msgs {
+            match msg {
+                FileOpMsg::Progress(t) => {
+                    self.fileop_status = Some(t);
+                }
+                FileOpMsg::DoneOne(p, detail) => {
+                    self.fileop_done += 1;
+                    self.analyzer_feedback = Some(format!("✓ {detail}"));
+                    self.after_removed(&p);
+                }
+                FileOpMsg::FailedOne(p, e) => {
+                    self.fileop_done += 1;
+                    self.fileop_status = Some(format!("⚠ {}: {e}", p.display()));
+                }
+                FileOpMsg::Finished { summary, failed } => {
+                    self.fileop_rx = None;
+                    self.fileop_status = None;
+                    self.analyzer_feedback = Some(summary.clone());
+                    if failed == 0 {
+                        self.set_status(summary);
+                    } else {
+                        self.set_error(summary);
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -1639,6 +1687,7 @@ impl eframe::App for FileMapApp {
         self.poll_analyzer(ctx);
         self.poll_ollama(ctx);
         self.poll_updates(ctx);
+        self.poll_file_ops(ctx);
         // Editor save shortcut.
         if self.editor.is_some()
             && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S))
@@ -1957,7 +2006,59 @@ impl FileMapApp {
         });
     }
 
+    /// Persistent "Working — <action>" banner with progress bar, shown
+    /// during scans, CleanUp analysis, Ollama calls, and file ops so
+    /// long work never looks like a hung app.
+    fn show_working_banner(&self, ui: &mut egui::Ui) {
+        let pulse = {
+            let t = ui.ctx().input(|i| i.time);
+            (0.5 + 0.5 * (t * 1.5).sin()) as f32
+        };
+        let (text, frac): (String, f32) = if self.fileop_rx.is_some() {
+            let frac = if self.fileop_total > 0 {
+                self.fileop_done as f32 / self.fileop_total as f32
+            } else {
+                pulse
+            };
+            (
+                self.fileop_status
+                    .clone()
+                    .unwrap_or_else(|| "Working — file operation…".into()),
+                frac,
+            )
+        } else if self.scanning {
+            (
+                format!(
+                    "Working — Scanning {}… ({} entries so far)",
+                    self.path_input, self.progress_count
+                ),
+                pulse,
+            )
+        } else if self.analyzer_running {
+            (
+                "Working — CleanUp is analyzing caches, duplicates, installers, age and open files…"
+                    .into(),
+                pulse,
+            )
+        } else if self.ollama_busy {
+            (format!("Working — {}", self.status), pulse)
+        } else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(text).strong());
+        });
+        ui.add(
+            egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                .animate(true)
+                .desired_width(f32::INFINITY),
+        );
+        ui.separator();
+    }
+
     fn show_center(&mut self, ui: &mut egui::Ui) {
+        self.show_working_banner(ui);
         if self.result.is_none() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
