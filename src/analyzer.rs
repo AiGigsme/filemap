@@ -309,6 +309,69 @@ fn is_cache_path(path: &Path) -> Option<&'static str> {
     None
 }
 
+/// Plain-language explanation of a cache/build-output file: what it
+/// is, which app/tool it belongs to, why deleting it is safe, and
+/// the downside. Shown by the CleanUp view's ⓘ button and hover
+/// text for Cache/BuildOutput candidates; `None` for other paths.
+pub fn cache_explanation(path: &Path) -> Option<String> {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let after = |marker: &str| {
+        comps
+            .iter()
+            .position(|c| c == marker)
+            .and_then(|i| comps.get(i + 1))
+            .cloned()
+    };
+    let s = path_str(path);
+    if s.contains("/Library/Caches/") {
+        let app = after("Caches").unwrap_or_else(|| "an app".to_string());
+        return Some(format!(
+            "macOS app cache for “{app}” (~/Library/Caches/{app}/…). Apps put temporary, rebuildable stuff here — downloaded installers and updates, browser/tool binaries, thumbnails, compiled helpers. Why safe to delete: none of it is your documents or settings, and the app recreates or re-downloads what it needs. Downside: first use afterwards may be slower, or need the internet to download again."
+        ));
+    }
+    if s.contains("/.Trash/") {
+        return Some(
+            "Already in the Trash — this file was already deleted and is only waiting for the Trash to be emptied. Deleting it here just finishes the job (no app needs it).".into(),
+        );
+    }
+    if has_component(path, "__pycache__") {
+        return Some(
+            "Python bytecode cache (__pycache__): compiled .pyc files Python generates from .py source so the next run starts faster. Why safe: Python rebuilds them automatically — deleting only makes the next run recompile (a moment slower). Your .py source files are untouched.".into(),
+        );
+    }
+    if has_component(path, ".tox") {
+        return Some(
+            "tox test environment (.tox): a throwaway virtualenv tox creates to run tests. Why safe: `tox` recreates it on the next test run; the project source is untouched. Downside: recreating it takes a little time/network.".into(),
+        );
+    }
+    if has_component(path, ".pytest_cache") {
+        return Some(
+            "pytest cache (.pytest_cache): pytest's own notes about previous test runs. Why safe: pytest recreates it and only uses it to remember things like the last failed tests.".into(),
+        );
+    }
+    if has_component(path, ".mypy_cache") {
+        return Some(
+            "mypy cache (.mypy_cache): mypy's stored type-checking results. Why safe: mypy rebuilds it on the next type-check run (slower once, then fast again).".into(),
+        );
+    }
+    if let Some(tool) = after(".cache") {
+        return Some(format!(
+            "Tool cache for “{tool}” (~/.cache/{tool}/…). Tools (pip, npm, huggingface, browsers…) park rebuildable downloads and intermediates here. Why safe: the tool re-downloads or rebuilds what it needs. Downside: first use afterwards may need the internet or take longer."
+        ));
+    }
+    if has_component(path, "target")
+        && (has_component(path, "debug") || has_component(path, "release"))
+    {
+        return Some(
+            "Rust build output (target/debug or target/release): compiled binaries and intermediates from `cargo build`. Why safe: your source code is elsewhere — `cargo build` regenerates all of this. Downside: the next build recompiles from scratch, which can take minutes on big projects.".into(),
+        );
+    }
+    None
+}
+
 fn has_seq(path: &Path, a: &str, b: &str) -> bool {
     let comps: Vec<String> = path
         .components()
@@ -747,6 +810,32 @@ mod tests {
         let files = vec![file(&r.join("Downloads/Zed-0.1.dmg"), b"1234567890ab", 5)];
         let a = analyze_files(&files, &opts(0), &|_| Vec::new());
         assert_eq!(find(&a, "Zed-0.1.dmg").unwrap().verdict, Verdict::Caution);
+    }
+
+    #[test]
+    fn cache_explanations_name_owner_and_safety() {
+        let app = cache_explanation(Path::new(
+            "/Users/x/Library/Caches/ollama/updates/abc/Ollama-darwin.zip",
+        ))
+        .expect("Library/Caches path explained");
+        assert!(app.contains("ollama"), "names the owning app: {app}");
+        assert!(app.contains("Safe to delete") || app.contains("Why safe"), "{app}");
+
+        let py = cache_explanation(Path::new("/x/proj/__pycache__/m.cpython-312.pyc"))
+            .expect("__pycache__ explained");
+        assert!(py.contains("Python"), "{py}");
+
+        let tool =
+            cache_explanation(Path::new("/Users/x/.cache/huggingface/hub/model.bin"))
+                .expect(".cache path explained");
+        assert!(tool.contains("huggingface"), "names the tool: {tool}");
+
+        let rust = cache_explanation(Path::new("/x/proj/target/release/filemap"))
+            .expect("target/release explained");
+        assert!(rust.contains("cargo build"), "{rust}");
+
+        assert!(cache_explanation(Path::new("/Users/x/Documents/report.pdf")).is_none());
+        assert!(cache_explanation(Path::new("/Users/x/Downloads/movie.mp4")).is_none());
     }
 
     #[test]
