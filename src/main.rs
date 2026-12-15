@@ -1027,7 +1027,7 @@ impl FileMapApp {
                     self.cleanup_zip_only = false;
                     if let Some(a) = &self.analyzer {
                         self.set_status(format!(
-                            "CleanUp done: {} reclaimable by deleting, {} by archiving ({} protected/kept).",
+                            "CleanUp done: {} reclaimable by deleting, {} of originals to archive (zips will be smaller; net saved = originals minus zip sizes, after Trash is emptied) ({} protected/kept).",
                             human_size(a.delete_bytes),
                             human_size(a.archive_bytes),
                             a.kept_count
@@ -1703,7 +1703,7 @@ fn self_test_analyze(path: &Path, min_mb: f64) -> Result<(), Box<dyn std::error:
     opts.min_size = (min_mb.max(0.0) * 1024.0 * 1024.0) as u64;
     let a = analyze_files(&infos, &opts, &|p| open_by(p));
     println!(
-        "Safe to delete: {} files ({}) · Safe to archive: {} ({}) · Caution: {} · Kept/protected: {} ({})",
+        "Safe to delete: {} files ({}) · Safe to archive (originals to zip): {} ({}) · Caution: {} · Kept/protected: {} ({})",
         a.candidates.iter().filter(|c| c.verdict == Verdict::Delete).count(),
         human_size(a.delete_bytes),
         a.candidates.iter().filter(|c| c.verdict == Verdict::Archive).count(),
@@ -3254,7 +3254,7 @@ impl FileMapApp {
             .iter()
             .filter_map(|k| kind_totals.get(k).map(|(n, b)| (*k, *n, *b)))
             .collect();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
                     "🟢 Safe to delete: {} files · {} reclaimable",
@@ -3265,7 +3265,7 @@ impl FileMapApp {
             );
             ui.label(
                 RichText::new(format!(
-                    "🔵 Safe to archive: {} files · {} in zips (originals to Trash)",
+                    "🔵 Safe to archive: {} files · {} of originals to zip (originals → Trash; net saved = originals − zip sizes)",
                     n_archive,
                     human_size(analysis.archive_bytes)
                 ))
@@ -3362,7 +3362,7 @@ impl FileMapApp {
                 if n_archive > 0 {
                     let active = self.cleanup_archive_only;
                     let btn = egui::Button::new(format!(
-                        "🔵 Archive (zip) · {} · {}",
+                        "🔵 Archive: zip these · {} · {} originals",
                         n_archive,
                         human_size(archive_bytes)
                     ))
@@ -3383,7 +3383,7 @@ impl FileMapApp {
                             );
                             self.deselect_paths(&grp);
                             self.status = format!(
-                                "Deselected Archive (zip) group ({} items removed from selection).",
+                                "Deselected Archive (zip these) group ({} items removed from selection).",
                                 grp.len()
                             );
                         } else {
@@ -3394,7 +3394,7 @@ impl FileMapApp {
                                 Verdict::Archive,
                             );
                             self.status = format!(
-                                "Selected {} Safe-to-archive items ({}) — 📦 Archive+Trash All Selected zips them then trashes the originals (or 🗑 Delete All Selected trashes directly). Click the chip again to deselect.",
+                                "Selected {} Safe-to-archive items ({} of originals — zips will be smaller than that) — 📦 Archive+Trash All Selected zips them then trashes the originals (or 🗑 Delete All Selected trashes directly). Click the chip again to deselect.",
                                 self.cleanup_selected.len(),
                                 human_size(archive_bytes)
                             );
@@ -5196,7 +5196,7 @@ mod tests {
         let joined = texts.join(" ");
         for needle in [
             ".zip files",
-            "Archive (zip)",
+            "Archive: zip these",
             "Delete All Selected",
             "Archive+Trash All Selected",
         ] {
