@@ -1180,11 +1180,7 @@ impl FileMapApp {
                     }
                 }
             }
-            let mut summary = if errs.is_empty() {
-                format!("✓ {done_label} {ok} item(s).")
-            } else {
-                format!("{done_label} {ok}; {} failed: {}", errs.len(), errs.join("; "))
-            };
+            let mut summary = bulk_summary(done_label, ok, &errs);
             if skipped_dirs > 0 {
                 summary.push_str(&format!(
                     "; skipped {skipped_dirs} folder(s) — archive folders manually"
@@ -5083,6 +5079,32 @@ fn category_for_ext(ext: &str) -> &'static str {
     }
 }
 
+/// One-line outcome string for a bulk file operation, shown in the
+/// status bar and the CleanUp feedback label. Capped: a 34-failure
+/// run (read-only Go module-cache files) used to dump every long
+/// path+error into one giant wall of text covering the window.
+fn bulk_summary(done_label: &str, ok: usize, errs: &[String]) -> String {
+    if errs.is_empty() {
+        return format!("✓ {done_label} {ok} item(s).");
+    }
+    let shown = errs.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+    let mut s = if errs.len() > 3 {
+        format!(
+            "{done_label} {ok}; {} failed: {shown}; …and {} more failed",
+            errs.len(),
+            errs.len() - 3
+        )
+    } else {
+        format!("{done_label} {ok}; {} failed: {shown}", errs.len())
+    };
+    if errs.iter().any(|e| e.contains("Permission denied")) {
+        s.push_str(
+            " — read-only files/folders (e.g. Go module cache) can't be moved; they were left untouched",
+        );
+    }
+    s
+}
+
 fn list_many(paths: &[PathBuf]) -> String {
     let mut s: Vec<String> = paths
         .iter()
@@ -5478,6 +5500,30 @@ mod tests {
         assert_eq!(a.candidates.len(), 57_000, "analysis pruned in one pass");
         assert_eq!(a.delete_bytes, 570_000, "totals recomputed once");
         assert!(app.cleanup_selected.is_empty(), "selection pruned");
+    }
+
+    #[test]
+    fn bulk_summary_caps_error_wall() {
+        let errs: Vec<String> = (0..34)
+            .map(|i| {
+                format!(
+                    "/Users/x/go/pkg/mod/golang.org/x/text@v0.31.0/file{i}.go: \
+                     move /Users/x/go/pkg/mod/golang.org/x/text@v0.31.0/file{i}.go → \
+                     /Users/x/.Trash/file{i}.go: Permission denied (os error 13)"
+                )
+            })
+            .collect();
+        let s = bulk_summary("Moved to Trash", 0, &errs);
+        assert!(s.len() < 700, "summary must stay cap-sized ({} chars): {s}", s.len());
+        assert!(s.contains("34 failed"), "{s}");
+        assert!(s.contains("31 more failed"), "{s}");
+        assert!(s.contains("read-only"), "{s}");
+        assert_eq!(
+            bulk_summary("Moved to Trash", 5, &[]),
+            "✓ Moved to Trash 5 item(s)."
+        );
+        let s3 = bulk_summary("Moved to Trash", 1, &["/a: nope".into()]);
+        assert!(s3.contains("/a: nope") && !s3.contains("read-only"), "{s3}");
     }
 
     #[test]
