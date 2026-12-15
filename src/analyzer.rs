@@ -117,7 +117,23 @@ impl Analysis {
     /// action) and recompute totals, so the Analyzer list reflects the
     /// action immediately instead of showing stale entries.
     pub fn remove_under(&mut self, removed: &Path) {
-        self.candidates.retain(|c| !c.path.starts_with(removed));
+        self.remove_paths(&std::collections::HashSet::from([removed.to_path_buf()]));
+    }
+
+    /// Bulk form of [`Self::remove_under`]: drop every candidate at or
+    /// under any path in `removed` in ONE retain + ONE totals pass.
+    /// (Per-item `remove_under` on a 3,175-file bulk Trash re-scanned
+    /// all ~265k candidates 3,175 times on the UI thread.)
+    pub fn remove_paths(&mut self, removed: &std::collections::HashSet<PathBuf>) {
+        if removed.is_empty() {
+            return;
+        }
+        self.candidates
+            .retain(|c| !c.path.ancestors().any(|a| removed.contains(a)));
+        self.recompute_totals();
+    }
+
+    fn recompute_totals(&mut self) {
         self.delete_bytes = 0;
         self.archive_bytes = 0;
         self.kept_count = 0;
@@ -885,6 +901,33 @@ mod tests {
         a.remove_under(&r.join("old"));
         assert!(a.candidates.is_empty());
         assert_eq!(a.archive_bytes, 0);
+    }
+
+    #[test]
+    fn remove_paths_bulk_prunes_and_recomputes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let files = vec![
+            file(&r.join("__pycache__/a.pyc"), b"1234567890", 1),
+            file(&r.join("old/b.mp4"), b"1234567890", 800),
+            file(&r.join("old/c.mp4"), b"1234567890", 800),
+            file(&r.join("keep/d.mp4"), b"1234567890", 800),
+        ];
+        let mut a = analyze_files(&files, &opts(0), &|_| Vec::new());
+        let before = a.candidates.len();
+        let set: std::collections::HashSet<PathBuf> = [
+            r.join("__pycache__/a.pyc"),
+            r.join("old"),
+        ]
+        .into_iter()
+        .collect();
+        a.remove_paths(&set);
+        assert_eq!(a.candidates.len(), before - 3, "bulk prune drops exact + under-dir");
+        assert!(find(&a, "d.mp4").is_some(), "unrelated candidate survives");
+        assert_eq!(a.archive_bytes, 10, "totals recomputed after bulk prune");
+        assert_eq!(a.delete_bytes, 0);
+        a.remove_paths(&std::collections::HashSet::new());
+        assert_eq!(a.archive_bytes, 10, "empty set is a no-op");
     }
 
     #[test]

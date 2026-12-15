@@ -29,7 +29,8 @@ use filemap::model::{
     archive_to_zip, category_label, collect_stats, create_file, create_folder, delete_permanent,
     disk_space, duplicate_path, fmt_time, human_size, largest_files, lsof_open_files,
     mode_to_perm9, open_by, open_path, perm9_to_mode, perm_string, perm_string_full,
-    read_text_file, remove_from_tree, rename_path, reveal_path, rewrite_paths, save_text_file,
+    read_text_file, remove_paths_from_tree, rename_path, reveal_path, rewrite_paths,
+    save_text_file,
     scan, scan_subtree, set_hidden_flag, set_permissions_mode, sort_for_removal,
     trash_path_default, Kind, Node, ScanResult, ScanSettings,
 };
@@ -347,6 +348,10 @@ struct FileMapApp {
     fileop_status: Option<String>,
     fileop_total: usize,
     fileop_done: usize,
+    /// Removed paths awaiting batched tree/analysis pruning —
+    /// applied in one pass per ≥256 removals (or at finish), not
+    /// per file (per-file pruning beachballed bulk Trash).
+    fileop_pending: Vec<PathBuf>,
     /// Category filter (e.g. "Archive") from the Types color legend;
     /// combines with the extension filter, cleared when one is set via
     /// the other control.
@@ -463,6 +468,7 @@ impl FileMapApp {
             fileop_status: None,
             fileop_total: 0,
             fileop_done: 0,
+            fileop_pending: Vec::new(),
             cat_filter: None,
             cleanup_kind_filter: None,
             cleanup_archive_only: false,
@@ -696,27 +702,46 @@ impl FileMapApp {
     }
 
     fn after_removed(&mut self, path: &Path) {
-        if let Some(r) = &mut self.result {
-            remove_from_tree(&mut r.root, path);
+        self.after_removed_many(&[path.to_path_buf()]);
+    }
+
+    /// Batch form of `after_removed`: prune tree, selections and the
+    /// Analyzer list for many removed paths in ONE pass each (one
+    /// tree traversal, one candidate retain + totals, one stats
+    /// refresh). Per-path `after_removed` on a 3,175-file bulk Trash
+    /// meant ~3 full tree walks + 2 candidate rescans per file on
+    /// the UI thread — the continuous beachball during the op.
+    fn after_removed_many(&mut self, removed: &[PathBuf]) {
+        if removed.is_empty() {
+            return;
         }
-        if self.selected.as_deref() == Some(path) {
+        let set: HashSet<PathBuf> = removed.iter().cloned().collect();
+        let under_removed = |p: &Path| p.ancestors().any(|a| set.contains(a));
+        if let Some(r) = &mut self.result {
+            remove_paths_from_tree(&mut r.root, &set);
+        }
+        if self.selected.as_deref().is_some_and(&under_removed) {
             self.selected = None;
             self.perm_for = None;
         }
-        if self.focus == path {
-            self.focus = path
-                .parent()
+        if under_removed(&self.focus) {
+            // Nearest surviving ancestor (the scan root always survives:
+            // remove_paths_from_tree never removes the root itself).
+            self.focus = self
+                .focus
+                .ancestors()
+                .find(|&a| !set.contains(a))
                 .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| path.to_path_buf());
+                .unwrap_or_else(|| self.focus.clone());
         }
-        // Prune bulk checks at/under the removed path.
-        self.checked.retain(|p| !p.starts_with(path));
-        // Prune the CleanUp multi-select list too.
-        self.cleanup_selected.retain(|p| !p.starts_with(path));
+        // Prune bulk checks and the CleanUp multi-selection at/under
+        // any removed path.
+        self.checked.retain(|p| !under_removed(p));
+        self.cleanup_selected.retain(|p| !under_removed(p));
         // Prune the Analyzer list too, so acted-on items disappear
         // immediately instead of looking like nothing happened.
         if let Some(a) = &mut self.analyzer {
-            a.remove_under(path);
+            a.remove_paths(&set);
         }
         self.refresh_stats();
     }
@@ -1107,6 +1132,7 @@ impl FileMapApp {
         self.fileop_rx = Some(rx);
         self.fileop_total = paths.len();
         self.fileop_done = 0;
+        self.fileop_pending.clear();
         self.fileop_status = Some("Working — starting…".into());
         std::thread::spawn(move || {
             let (verb, done_label): (&str, &str) = match kind {
@@ -1187,6 +1213,7 @@ impl FileMapApp {
             None => return,
         };
         ctx.request_repaint();
+        let mut finished = false;
         for msg in msgs {
             match msg {
                 FileOpMsg::Progress(t) => {
@@ -1195,13 +1222,18 @@ impl FileMapApp {
                 FileOpMsg::DoneOne(p, detail) => {
                     self.fileop_done += 1;
                     self.analyzer_feedback = Some(format!("✓ {detail}"));
-                    self.after_removed(&p);
+                    // Queue only — pruning the tree/analysis per file
+                    // (full tree walks + candidate rescans each) froze
+                    // the UI for the whole bulk operation. Applied in
+                    // one batch below.
+                    self.fileop_pending.push(p);
                 }
                 FileOpMsg::FailedOne(p, e) => {
                     self.fileop_done += 1;
                     self.fileop_status = Some(format!("⚠ {}: {e}", p.display()));
                 }
                 FileOpMsg::Finished { summary, failed } => {
+                    finished = true;
                     self.fileop_rx = None;
                     self.fileop_status = None;
                     self.analyzer_feedback = Some(summary.clone());
@@ -1213,6 +1245,12 @@ impl FileMapApp {
                     break;
                 }
             }
+        }
+        // Apply queued tree/analysis pruning in ONE pass each, at
+        // most per 256 removals (and always at finish).
+        if finished || self.fileop_pending.len() >= 256 {
+            let pending = std::mem::take(&mut self.fileop_pending);
+            self.after_removed_many(&pending);
         }
     }
 
@@ -5333,6 +5371,113 @@ mod tests {
             "3 CleanUp frames with 20k duplicates selected took {:?} (beachball regression)",
             t.elapsed()
         );
+    }
+
+    /// Regression test for the bulk-Trash beachball: applying 3,000
+    /// per-file completions must batch (one tree pass, one candidate
+    /// pass, one stats refresh), not re-walk/prune everything per
+    /// file on the UI thread (that froze the window for minutes
+    /// during a 3,175-file Duplicates cleanup).
+    #[test]
+    fn poll_file_ops_batches_bulk_removal_pruning() {
+        let home = std::env::temp_dir().join("filemap-inspector-layout-home");
+        let _ = std::fs::create_dir_all(&home);
+        std::env::set_var("HOME", &home);
+
+        let node = |path: PathBuf, size: u64| Node {
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path,
+            kind: Kind::File,
+            size,
+            allocated: size,
+            mode: 0o100644,
+            uid: 501,
+            gid: 20,
+            mtime: None,
+            btime: None,
+            link_target: None,
+            hidden_name: false,
+            hidden_flag: false,
+            subtree_files: 1,
+            subtree_dirs: 0,
+            children: Vec::new(),
+        };
+        let dup_paths: Vec<PathBuf> = (0..3000)
+            .map(|i| PathBuf::from(format!("/x/dup{i}.bin")))
+            .collect();
+        let mut root = node(PathBuf::from("/x"), 30_000);
+        root.kind = Kind::Dir;
+        root.subtree_files = 3000;
+        root.subtree_dirs = 1;
+        root.children = dup_paths.iter().map(|p| node(p.clone(), 10)).collect();
+
+        let candidates: Vec<Candidate> = (0..60_000)
+            .map(|i| Candidate {
+                path: PathBuf::from(format!("/x/dup{i}.bin")),
+                name: format!("dup{i}.bin"),
+                size: 10,
+                allocated: 10,
+                age_days: None,
+                verdict: Verdict::Delete,
+                kind: CleanupKind::Duplicate,
+                reasons: vec!["identical duplicate".into()],
+                duplicate_of: None,
+            })
+            .collect();
+
+        let mut app = FileMapApp::new(home, false);
+        app.result = Some(ScanResult {
+            root,
+            stats: filemap::model::Stats::default(),
+            errors: Vec::new(),
+            error_count: 0,
+            duration: std::time::Duration::from_secs(1),
+            partial: false,
+        });
+        app.focus = PathBuf::from("/x");
+        app.analyzer = Some(Analysis {
+            candidates,
+            kept_count: 0,
+            kept_bytes: 0,
+            delete_bytes: 600_000,
+            archive_bytes: 0,
+        });
+        app.cleanup_selected = dup_paths.clone();
+
+        let (tx, rx) = channel::<FileOpMsg>();
+        for p in &dup_paths {
+            tx.send(FileOpMsg::DoneOne(p.clone(), "Moved to Trash".into()))
+                .unwrap();
+        }
+        tx.send(FileOpMsg::Finished {
+            summary: "done".into(),
+            failed: 0,
+        })
+        .unwrap();
+        app.fileop_rx = Some(rx);
+        app.fileop_total = dup_paths.len();
+
+        let ctx = egui::Context::default();
+        let t = std::time::Instant::now();
+        app.poll_file_ops(&ctx);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(3),
+            "batched poll of 3,000 completions took {:?} (beachball regression)",
+            t.elapsed()
+        );
+        assert_eq!(app.fileop_done, 3000);
+        assert!(app.fileop_rx.is_none(), "Finished clears the receiver");
+        assert!(app.fileop_pending.is_empty());
+        let r = app.result.as_ref().unwrap();
+        assert!(r.root.children.is_empty(), "tree pruned in one pass");
+        assert_eq!(r.root.size, 0);
+        let a = app.analyzer.as_ref().unwrap();
+        assert_eq!(a.candidates.len(), 57_000, "analysis pruned in one pass");
+        assert_eq!(a.delete_bytes, 570_000, "totals recomputed once");
+        assert!(app.cleanup_selected.is_empty(), "selection pruned");
     }
 
     #[test]

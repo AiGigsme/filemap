@@ -657,6 +657,34 @@ pub fn remove_from_tree(root: &mut Node, path: &Path) -> bool {
     }
 }
 
+/// Remove every node whose path is in `paths` in ONE tree traversal
+/// (bulk counterpart of [`remove_from_tree`], which re-walks the whole
+/// tree and recomputes sizes per removal — prohibitive for thousands
+/// of bulk-trash items). The scan root itself is never removed.
+/// Returns true if anything was removed.
+pub fn remove_paths_from_tree(root: &mut Node, paths: &std::collections::HashSet<PathBuf>) -> bool {
+    fn rec(node: &mut Node, set: &std::collections::HashSet<PathBuf>) -> bool {
+        let before = node.children.len();
+        node.children.retain(|c| !set.contains(&c.path));
+        let mut changed = node.children.len() != before;
+        for c in &mut node.children {
+            if rec(c, set) {
+                changed = true;
+            }
+        }
+        changed
+    }
+    if paths.is_empty() {
+        return false;
+    }
+    if rec(root, paths) {
+        recompute_sizes(root);
+        true
+    } else {
+        false
+    }
+}
+
 /// Insert `child` under `parent_path` (freshly scanned subtree works).
 pub fn insert_into_tree(root: &mut Node, parent_path: &Path, child: Node) -> bool {
     let Some(parent) = root.find_mut(parent_path) else {
@@ -1373,6 +1401,38 @@ mod tests {
         assert!(remove_from_tree(&mut node, &root_path.join("a.txt")));
         assert_eq!(node.size, 7);
         assert!(!remove_from_tree(&mut node, &root_path)); // root protected
+    }
+
+    #[test]
+    fn remove_paths_from_tree_bulk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().to_path_buf();
+        write_file(&root_path.join("a.txt"), b"12345");
+        std::fs::create_dir_all(root_path.join("sub")).unwrap();
+        write_file(&root_path.join("sub/b.txt"), b"123");
+        write_file(&root_path.join("sub/c.txt"), b"12");
+        write_file(&root_path.join("keep.txt"), b"1");
+        let mut node = scan_subtree(&root_path).unwrap();
+        assert_eq!(node.size, 11);
+        let set: std::collections::HashSet<PathBuf> = [
+            root_path.join("a.txt"),
+            root_path.join("sub"),
+            root_path.clone(), // root itself must survive (as in remove_from_tree)
+        ]
+        .into_iter()
+        .collect();
+        assert!(remove_paths_from_tree(&mut node, &set));
+        assert_eq!(node.size, 1, "only keep.txt remains, sizes recomputed once");
+        assert!(node.find(&root_path.join("keep.txt")).is_some());
+        assert!(node.find(&root_path.join("a.txt")).is_none());
+        assert!(node.find(&root_path.join("sub/b.txt")).is_none());
+        assert_eq!(node.path, root_path);
+        // Empty / no-match sets report false and change nothing.
+        assert!(!remove_paths_from_tree(&mut node, &std::collections::HashSet::new()));
+        assert!(!remove_paths_from_tree(
+            &mut node,
+            &std::collections::HashSet::from([root_path.join("nope.txt")])
+        ));
     }
 
     #[test]
